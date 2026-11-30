@@ -241,7 +241,9 @@ def sync_regions_and_dns() -> dict:
 
     resolved_count = 0
     for row in rows:
-        v4, v6 = oracle_monitor.resolve_endpoint_ips(row["endpoint_host"], row["region_key"])
+        ep = row["endpoint_host"]
+        # 如果 endpoint_host 本身是 IPv4/IPv6（如自定义服务器直接填了 IP），直接识别
+        v4, v6 = oracle_monitor.resolve_endpoint_ips(ep, row["region_key"] if row["area"] != "CUSTOM" else "")
         if v4 or v6:
             resolved_count += 1
         with DB_LOCK:
@@ -312,8 +314,10 @@ def run_signup_check() -> dict:
     with DB_LOCK:
         conn = get_conn()
         try:
-            all_rows = conn.execute("SELECT region_key FROM regions").fetchall()
+            all_rows = conn.execute("SELECT region_key, area FROM regions").fetchall()
             for row in all_rows:
+                if row["area"] == "CUSTOM":
+                    continue
                 rk = row["region_key"].lower()
                 # signup API 的 id 有时是 ap-tokyo-1 或缩写，做精确或前缀包含匹配
                 matched = 1 if (rk in avail_keys or any(rk in ak or ak in rk for ak in avail_keys if len(ak) >= 5)) else 0
@@ -562,6 +566,17 @@ class HubHandler(BaseHTTPRequestHandler):
                         """,
                         (int(now - 86400),),
                     ).fetchall()
+                    trace_rows = conn.execute(
+                        """
+                        SELECT tr.region_key, tr.node_name, tr.family, tr.route_tag, tr.ts
+                        FROM traceroute_cache tr
+                        INNER JOIN (
+                            SELECT region_key, node_name, family, MAX(id) AS max_id
+                            FROM traceroute_cache
+                            GROUP BY region_key, node_name, family
+                        ) t ON tr.id = t.max_id
+                        """
+                    ).fetchall()
                     alerts = [
                         dict(a)
                         for a in conn.execute("SELECT * FROM alerts WHERE acked=0 ORDER BY id DESC LIMIT 20").fetchall()
@@ -569,11 +584,19 @@ class HubHandler(BaseHTTPRequestHandler):
                 finally:
                     conn.close()
 
+            trace_map: dict[tuple[str, str, str], dict] = {}
+            for tr in trace_rows:
+                trace_map[(tr["region_key"], tr["node_name"], str(tr["family"]))] = {
+                    "route_tag": tr["route_tag"] or "",
+                    "trace_ts": tr["ts"],
+                }
+
             matrix: dict[str, dict] = {}
             for row in latest_rows:
                 rk = row["region_key"]
                 nn = row["node_name"]
                 fam = str(row["family"])
+                tinfo = trace_map.get((rk, nn, fam), {})
                 matrix.setdefault(rk, {}).setdefault(nn, {})[fam] = {
                     "ts": row["ts"],
                     "ip": row["target_ip"],
@@ -583,6 +606,8 @@ class HubHandler(BaseHTTPRequestHandler):
                     "jitter_ms": row["jitter_ms"],
                     "loss_pct": row["loss_pct"],
                     "error": row["error"],
+                    "route_tag": tinfo.get("route_tag", ""),
+                    "trace_ts": tinfo.get("trace_ts", 0),
                 }
 
             self._send_json(200, {
@@ -876,6 +901,51 @@ class HubHandler(BaseHTTPRequestHandler):
                             rkey,
                         ),
                     )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/region/add_custom":
+            name = str(body.get("name", "")).strip()
+            target = str(body.get("target", "")).strip()
+            tags = str(body.get("tags", "")).strip()
+            if not name or not target:
+                self._send_json(400, {"ok": False, "error": "请填写名称和 IP / 域名"})
+                return
+            rkey = f"custom_{secrets.token_hex(4)}"
+            v4, v6 = oracle_monitor.resolve_endpoint_ips(target, "")
+            now = int(time.time())
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO regions(
+                            region_key, display_name, area, endpoint_host,
+                            resolved_v4, resolved_v6, is_signup_available, tags, enabled, updated_at
+                        ) VALUES(?, ?, 'CUSTOM', ?, ?, ?, 0, ?, 1, ?)
+                        """,
+                        (rkey, name, target, v4 or "", v6 or "", tags or "自定义", now),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True, "region_key": rkey, "resolved_v4": v4, "resolved_v6": v6})
+            return
+
+        if path == "/api/region/delete_custom":
+            rkey = str(body.get("region_key", "")).strip()
+            if not rkey.startswith("custom_"):
+                self._send_json(400, {"ok": False, "error": "仅支持删除自定义服务器"})
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute("DELETE FROM regions WHERE region_key=? AND area='CUSTOM'", (rkey,))
+                    conn.execute("DELETE FROM probe_results WHERE region_key=?", (rkey,))
+                    conn.execute("DELETE FROM traceroute_cache WHERE region_key=?", (rkey,))
                     conn.commit()
                 finally:
                     conn.close()

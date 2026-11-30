@@ -93,8 +93,13 @@
     .b-closed { background: rgba(142,160,194,.12); color: var(--muted); border: 1px solid var(--border); }
     .b-tag { background: rgba(139,92,246,.18); color: #c4b5fd; border: 1px solid rgba(139,92,246,.35); margin-left: 4px; }
     .rtt-box { display: flex; flex-direction: column; gap: 2px; font-variant-numeric: tabular-nums; }
+    .rtt-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .rtt-main { font-weight: 700; font-size: 14px; }
     .rtt-sub { font-size: 11px; color: var(--muted); }
+    .rt-tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 600; cursor: help; }
+    .rt-direct { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
+    .rt-detour { background: rgba(239,68,68,.18); color: #f87171; border: 1px solid rgba(239,68,68,.35); }
+    .rt-other { background: rgba(142,160,194,.14); color: #cbd5e1; border: 1px solid var(--border); }
     .c-good { color: var(--green); }
     .c-mid { color: var(--yellow); }
     .c-bad { color: var(--red); }
@@ -157,8 +162,10 @@
       <div class="tab" data-area="EU" onclick="setArea('EU')">欧洲 (EU)</div>
       <div class="tab" data-area="MEA" onclick="setArea('MEA')">中东/非洲</div>
       <div class="tab" data-area="SA" onclick="setArea('SA')">南美 (SA)</div>
+      <div class="tab" data-area="CUSTOM" onclick="setArea('CUSTOM')">⭐ 自定义</div>
     </div>
     <div class="filters">
+      <button class="sm primary" onclick="openAddCustomModal()">+ 添加自定义服务器</button>
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
         <input type="checkbox" id="onlySignup" onchange="renderTable()" /> 仅看当前可注册区
       </label>
@@ -230,6 +237,24 @@
   </div>
 </div>
 
+<!-- 添加自定义服务器弹窗 -->
+<div class="modal-mask" id="addCustomModal">
+  <div class="modal" style="max-width:480px;">
+    <div class="modal-head">
+      <span>+ 添加自定义服务器（支持定时测速 + 24h 曲线 + 路由追踪）</span>
+      <button class="sm" onclick="closeModal('addCustomModal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <label>服务器名称<br/><input id="customAddName" style="width:100%;margin-top:4px;" placeholder="例如：搬瓦工-美西 / 香港BGP" /></label>
+        <label>域名或 IPv4 / IPv6<br/><input id="customAddTarget" style="width:100%;margin-top:4px;" placeholder="例如：jp.example.com 或 1.2.3.4" /></label>
+        <label>备注标签（可选）<br/><input id="customAddTags" style="width:100%;margin-top:4px;" placeholder="例如：主力机, CN2" /></label>
+        <button class="primary" onclick="saveCustomServer()">确认添加</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- 接入 Agent 弹窗 -->
 <div class="modal-mask" id="agentModal">
   <div class="modal" style="max-width:740px;">
@@ -258,12 +283,24 @@ function rttClass(ms, loss) {
   return 'c-bad';
 }
 
+function renderRouteBadge(routeTag) {
+  if (!routeTag) return '';
+  if (routeTag.includes('绕')) {
+    return `<span class="rt-tag rt-detour" title="${routeTag}">绕路</span>`;
+  }
+  if (routeTag.includes('直连') || routeTag.includes('直达') || routeTag.includes('CN2') || routeTag.includes('9929')) {
+    return `<span class="rt-tag rt-direct" title="${routeTag}">直连</span>`;
+  }
+  return `<span class="rt-tag rt-other" title="${routeTag}">${routeTag.split('·').pop().trim()}</span>`;
+}
+
 function renderCell(data) {
   if (!data) return '<span class="c-na">-</span>';
   const cls = rttClass(data.median_ms, data.loss_pct);
   const rttTxt = data.median_ms !== null && data.median_ms !== undefined ? `${data.median_ms} ms` : '超时';
   const sub = `丢包 ${data.loss_pct}%` + (data.jitter_ms !== null && data.jitter_ms !== undefined ? ` · 抖动 ${data.jitter_ms}` : '');
-  return `<div class="rtt-box"><span class="rtt-main ${cls}">${rttTxt}</span><span class="rtt-sub">${sub}</span></div>`;
+  const rtBadge = renderRouteBadge(data.route_tag);
+  return `<div class="rtt-box"><div class="rtt-line"><span class="rtt-main ${cls}">${rttTxt}</span>${rtBadge}</div><span class="rtt-sub">${sub}</span></div>`;
 }
 
 async function fetchOverview() {
@@ -349,9 +386,11 @@ function renderTable() {
 
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = rows.map(r => {
-    const signupBadge = r.is_signup_available
-      ? '<span class="badge b-open">可注册</span>'
-      : '<span class="badge b-closed">受限/未开放</span>';
+    const signupBadge = r.area === 'CUSTOM'
+      ? '<span class="badge b-tag">自定义</span>'
+      : (r.is_signup_available
+        ? '<span class="badge b-open">可注册</span>'
+        : '<span class="badge b-closed">受限/未开放</span>');
     const tagBadges = (r.tags || '').split(',').map(s => s.trim()).filter(Boolean)
       .map(t => `<span class="badge b-tag">${t}</span>`).join('');
 
@@ -361,11 +400,15 @@ function renderTable() {
       cols += `<td>${renderCell(m['4'])}</td><td>${renderCell(m['6'])}</td>`;
     });
 
+    const delBtn = r.area === 'CUSTOM'
+      ? ` <button class="sm" onclick="deleteCustomServer('${r.region_key}', '${r.display_name}')">🗑️</button>`
+      : '';
+
     return `
       <tr>
         <td>
           <div style="font-weight:600;">${r.display_name}</div>
-          <div style="font-size:12px;color:var(--muted);">${r.region_key} · ${r.area}</div>
+          <div style="font-size:12px;color:var(--muted);">${r.area === 'CUSTOM' ? r.endpoint_host : r.region_key} · ${r.area}</div>
         </td>
         <td>${signupBadge}${tagBadges}</td>
         ${cols}
@@ -373,7 +416,7 @@ function renderTable() {
           <button class="sm" onclick="openHistory('${r.region_key}', '${r.display_name}')">📈 24h</button>
           <button class="sm" onclick="runTraceroute('${r.region_key}', 4)">🛤️ v4</button>
           <button class="sm" onclick="runTraceroute('${r.region_key}', 6)">🛤️ v6</button>
-          <button class="sm" onclick="openEdit('${r.region_key}')">⚙️</button>
+          <button class="sm" onclick="openEdit('${r.region_key}')">⚙️</button>${delBtn}
         </td>
       </tr>
     `;
@@ -482,6 +525,7 @@ async function runTraceroute(region, family) {
   const nodes = data.nodes || {};
   document.getElementById('traceBody').innerHTML =
     `<div class="custom-grid">${Object.keys(nodes).map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
+  fetchOverview();
 }
 
 async function runCustomProbe() {
@@ -567,6 +611,40 @@ docker compose up -d</pre>
     <pre>python3 agent/agent.py --hub ${hubUrl} --token ${token} --name BL-电信</pre>
   `;
   document.getElementById('agentModal').classList.add('show');
+}
+
+function openAddCustomModal() {
+  document.getElementById('customAddName').value = '';
+  document.getElementById('customAddTarget').value = '';
+  document.getElementById('customAddTags').value = '';
+  document.getElementById('addCustomModal').classList.add('show');
+}
+
+async function saveCustomServer() {
+  const name = document.getElementById('customAddName').value.trim();
+  const target = document.getElementById('customAddTarget').value.trim();
+  const tags = document.getElementById('customAddTags').value.trim();
+  if (!name || !target) { alert('请填写名称和 IP / 域名'); return; }
+  const res = await fetch('/api/region/add_custom', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, target, tags })
+  });
+  const data = await res.json();
+  if (!data.ok) { alert(data.error || '添加失败'); return; }
+  closeModal('addCustomModal');
+  setArea('CUSTOM');
+  fetchOverview();
+}
+
+async function deleteCustomServer(regionKey, name) {
+  if (!confirm(`确认删除自定义服务器「${name}」及其历史数据？`)) return;
+  await fetch('/api/region/delete_custom', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ region_key: regionKey })
+  });
+  fetchOverview();
 }
 
 function closeModal(id) {
