@@ -959,6 +959,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "bind_region": str(body.get("bind_region") or "").strip(),
                     "public_v4": str(body.get("public_v4") or "").strip(),
                     "public_v6": str(body.get("public_v6") or "").strip(),
+                    "return_port": int(body.get("return_port") or 443),
                     "version": body.get("version", ""),
                     "arch": body.get("arch", ""),
                     "os": body.get("os", ""),
@@ -1132,7 +1133,7 @@ class HubHandler(BaseHTTPRequestHandler):
                         "region": f"ret:{region}",
                         "ip": home_ip,
                         "family": family,
-                        "port": 443,
+                        "port": int(ag.get("return_port") or 443),
                         "max_ttl": 24,
                         "timeout": 2.2,
                     })

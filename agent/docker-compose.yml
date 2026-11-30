@@ -20,6 +20,7 @@ services:
       - USE_MARK=${USE_MARK:-1}
       - AGENT_ROLE=${AGENT_ROLE:-probe}
       - BIND_REGION=${BIND_REGION:-}
+      - RETURN_PORT=${RETURN_PORT:-443}
     logging:
       driver: "json-file"
       options:

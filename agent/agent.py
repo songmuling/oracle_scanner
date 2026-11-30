@@ -229,6 +229,7 @@ def main() -> None:
     parser.add_argument("--name", default=os.environ.get("NODE_ID", platform.node() or "Probe-Node"), help="Node display name")
     parser.add_argument("--role", default=os.environ.get("AGENT_ROLE", "probe"), help="Agent role: probe or return")
     parser.add_argument("--bind", default=os.environ.get("BIND_REGION", ""), help="Bound region_key or display_name for return agent")
+    parser.add_argument("--return-port", type=int, default=int(os.environ.get("RETURN_PORT", "443") or 443), help="Port on this probe node for return traceroute")
     parser.add_argument("--no-mark", action="store_true", help="Disable SO_MARK=0xff")
     args = parser.parse_args()
 
@@ -239,6 +240,7 @@ def main() -> None:
     if role not in ("probe", "return"):
         role = "probe"
     bind_region = args.bind.strip()
+    return_port = int(args.return_port or 443)
     env_mark = os.environ.get("USE_MARK", "1").strip().lower()
     use_mark = (not args.no_mark) and (env_mark not in ("0", "false", "no"))
     agent_id = get_or_create_agent_uuid()
@@ -283,6 +285,7 @@ def main() -> None:
                     "bind_region": bind_region,
                     "public_v4": public_ips["v4"],
                     "public_v6": public_ips["v6"],
+                    "return_port": return_port,
                     "version": AGENT_VERSION,
                     "arch": platform.machine(),
                     "os": platform.system(),
