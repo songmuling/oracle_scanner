@@ -29,7 +29,8 @@ import prober  # noqa: E402
 
 AGENT_VERSION = "1.0.0"
 STOP_EVENT = threading.Event()
-PROBE_LOCK = threading.Lock()
+PING_LOCK = threading.Lock()
+TRACE_LOCK = threading.Lock()
 
 SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
@@ -85,7 +86,8 @@ def handle_task(hub_url: str, token: str, agent_id: str, node_name: str,
     started_at = time.time()
 
     is_interactive = task_type in ("traceroute", "custom_probe")
-    acquired = PROBE_LOCK.acquire(timeout=6.0) if is_interactive else PROBE_LOCK.acquire(blocking=False)
+    lock = TRACE_LOCK if is_interactive else PING_LOCK
+    acquired = lock.acquire(timeout=6.0) if is_interactive else lock.acquire(blocking=False)
     if not acquired:
         try:
             http_json(f"{hub_url}/api/agent/report", token, {
@@ -216,7 +218,7 @@ def handle_task(hub_url: str, token: str, agent_id: str, node_name: str,
         except Exception:
             pass
     finally:
-        PROBE_LOCK.release()
+        lock.release()
 
 
 def main() -> None:
