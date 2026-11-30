@@ -456,11 +456,13 @@ def dispatch_single_region_ping(region_key: str) -> None:
         targets.append({"region": r["region_key"], "ip": ip6, "family": 6, "port": 443})
     if not targets:
         return
+    batch_ts = int(time.time())
     for ag in online:
         tid = f"ping_{secrets.token_hex(6)}"
         ag["task_queue"].put({
             "task_id": tid,
             "type": "batch_ping",
+            "batch_ts": batch_ts,
             "targets": targets,
             "rounds": 6,
             "timeout": 2.0,
@@ -476,19 +478,21 @@ def dispatch_batch_ping_to_all() -> dict:
     if not targets:
         return {"ok": False, "error": "无可用测速目标 IP"}
 
+    batch_ts = int(time.time())
     dispatched = []
     for ag in online:
         tid = f"ping_{secrets.token_hex(6)}"
         ag["task_queue"].put({
             "task_id": tid,
             "type": "batch_ping",
+            "batch_ts": batch_ts,
             "targets": targets,
             "rounds": 6,
             "timeout": 2.0,
             "concurrency": 4,
         })
         dispatched.append({"node_name": ag["node_name"], "task_id": tid})
-    set_meta("last_probe_dispatch", str(int(time.time())))
+    set_meta("last_probe_dispatch", str(batch_ts))
     return {"ok": True, "dispatched": dispatched, "target_count": len(targets)}
 
 
@@ -983,6 +987,7 @@ class HubHandler(BaseHTTPRequestHandler):
 
             if ttype == "batch_ping" and body.get("ok"):
                 rows = body.get("results", [])
+                row_ts = int(body.get("batch_ts") or now)
                 with DB_LOCK:
                     conn = get_conn()
                     try:
@@ -995,7 +1000,7 @@ class HubHandler(BaseHTTPRequestHandler):
                             """,
                             [
                                 (
-                                    now, agent_id, node_name, r.get("region", ""),
+                                    row_ts, agent_id, node_name, r.get("region", ""),
                                     int(r.get("family", 4)), r.get("ip", ""),
                                     r.get("min_ms"), r.get("median_ms"), r.get("avg_ms"),
                                     r.get("jitter_ms"), float(r.get("loss_pct", 100.0)),

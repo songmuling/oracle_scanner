@@ -550,16 +550,33 @@ async function openHistory(region, title) {
   const groups = {};
   (data.series || []).forEach(p => {
     const key = `${p.node_name} IPv${p.family}`;
-    groups[key] = groups[key] || [];
-    groups[key].push([p.ts * 1000, p.median_ms]);
+    const bucketMs = Math.floor(p.ts / 60) * 60 * 1000;
+    groups[key] = groups[key] || new Map();
+    groups[key].set(bucketMs, { value: [bucketMs, p.median_ms], loss: p.loss_pct });
   });
-  const series = Object.keys(groups).map(name => ({
-    name, type: 'line', smooth: true, showSymbol: false, data: groups[name]
+  const series = Object.keys(groups).sort().map(name => ({
+    name,
+    type: 'line',
+    smooth: true,
+    showSymbol: false,
+    data: Array.from(groups[name].values()).sort((a, b) => a.value[0] - b.value[0])
   }));
 
   chartInst.setOption({
     backgroundColor: 'transparent',
-    tooltip: { trigger: 'axis' },
+    tooltip: {
+      trigger: 'axis',
+      formatter: (params) => {
+        if (!params || !params.length) return '';
+        const t = new Date(params[0].value[0]).toLocaleString('zh-CN', { hour12: false });
+        const lines = params.map(p => {
+          const ms = p.value[1] !== null && p.value[1] !== undefined ? `${p.value[1]} ms` : '超时';
+          const loss = p.data && p.data.loss !== undefined ? ` (丢包 ${p.data.loss}%)` : '';
+          return `${p.marker} ${p.seriesName}: <b>${ms}</b>${loss}`;
+        });
+        return `<div style="font-size:12px;"><div style="margin-bottom:4px;color:#94a3b8;">${t}</div>${lines.join('<br/>')}</div>`;
+      }
+    },
     legend: { textStyle: { color: '#cbd5e1' } },
     xAxis: { type: 'time', axisLabel: { color: '#8ea0c2' } },
     yAxis: { type: 'value', name: '延迟 (ms)', axisLabel: { color: '#8ea0c2' }, splitLine: { lineStyle: { color: '#263354' } } },
