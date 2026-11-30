@@ -84,7 +84,9 @@ def handle_task(hub_url: str, token: str, agent_id: str, node_name: str,
     task_type = task.get("type", "")
     started_at = time.time()
 
-    if not PROBE_LOCK.acquire(blocking=False):
+    is_interactive = task_type in ("traceroute", "custom_probe")
+    acquired = PROBE_LOCK.acquire(timeout=6.0) if is_interactive else PROBE_LOCK.acquire(blocking=False)
+    if not acquired:
         try:
             http_json(f"{hub_url}/api/agent/report", token, {
                 "agent_id": agent_id,
