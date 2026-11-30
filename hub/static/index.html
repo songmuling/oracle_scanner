@@ -227,12 +227,19 @@
     </div>
     <div class="modal-body">
       <input type="hidden" id="editRegionKey" />
-      <div style="display:flex;flex-direction:column;gap:10px;">
+      <input type="hidden" id="editIsCustom" />
+      <div id="editCustomFields" style="display:none;flex-direction:column;gap:10px;margin-bottom:10px;">
+        <label>服务器名称<br/><input id="editCustomName" style="width:100%;margin-top:4px;" /></label>
+        <label>域名或 IPv4 / IPv6<br/><input id="editCustomTarget" style="width:100%;margin-top:4px;" /></label>
+      </div>
+      <div id="editOracleFields" style="display:flex;flex-direction:column;gap:10px;margin-bottom:10px;">
         <label>自定义 IPv4（留空则使用官方域名解析）<br/><input id="editV4" style="width:100%;margin-top:4px;" placeholder="例如 140.238.x.x" /></label>
         <label>自定义 IPv6（留空则使用官方域名解析）<br/><input id="editV6" style="width:100%;margin-top:4px;" placeholder="例如 2603:c020:..." /></label>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;">
         <label>自定义标签（逗号分隔，如：常规可选, 已有节点）<br/><input id="editTags" style="width:100%;margin-top:4px;" /></label>
         <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="editEnabled" /> 启用定时测速</label>
-        <button class="primary" onclick="saveRegionEdit()">保存设置</button>
+        <button class="primary" onclick="saveRegionEdit()">保存设置并立即测速</button>
       </div>
     </div>
   </div>
@@ -588,8 +595,16 @@ async function runCustomProbe() {
 function openEdit(rkey) {
   const r = STATE.regions.find(x => x.region_key === rkey);
   if (!r) return;
+  const isCustom = r.area === 'CUSTOM';
   document.getElementById('editRegionKey').value = r.region_key;
-  document.getElementById('editTitle').textContent = `编辑大区: ${r.display_name} (${r.region_key})`;
+  document.getElementById('editIsCustom').value = isCustom ? '1' : '0';
+  document.getElementById('editTitle').textContent = isCustom
+    ? `编辑自定义服务器: ${r.display_name}`
+    : `编辑大区: ${r.display_name} (${r.region_key})`;
+  document.getElementById('editCustomFields').style.display = isCustom ? 'flex' : 'none';
+  document.getElementById('editOracleFields').style.display = isCustom ? 'none' : 'flex';
+  document.getElementById('editCustomName').value = r.display_name || '';
+  document.getElementById('editCustomTarget').value = r.endpoint_host || '';
   document.getElementById('editV4').value = r.custom_v4 || '';
   document.getElementById('editV6').value = r.custom_v6 || '';
   document.getElementById('editTags').value = r.tags || '';
@@ -598,16 +613,23 @@ function openEdit(rkey) {
 }
 
 async function saveRegionEdit() {
+  const isCustom = document.getElementById('editIsCustom').value === '1';
   const body = {
     region_key: document.getElementById('editRegionKey').value,
-    custom_v4: document.getElementById('editV4').value.trim(),
-    custom_v6: document.getElementById('editV6').value.trim(),
     tags: document.getElementById('editTags').value.trim(),
     enabled: document.getElementById('editEnabled').checked,
   };
+  if (isCustom) {
+    body.display_name = document.getElementById('editCustomName').value.trim();
+    body.endpoint_host = document.getElementById('editCustomTarget').value.trim();
+  } else {
+    body.custom_v4 = document.getElementById('editV4').value.trim();
+    body.custom_v6 = document.getElementById('editV6').value.trim();
+  }
   await fetch('/api/region/update', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
   closeModal('editModal');
   fetchOverview();
+  setTimeout(fetchOverview, 3500);
 }
 
 function openAgentModal() {
@@ -653,6 +675,7 @@ async function saveCustomServer() {
   closeModal('addCustomModal');
   setArea('CUSTOM');
   fetchOverview();
+  setTimeout(fetchOverview, 3500);
 }
 
 async function deleteCustomServer(regionKey, name) {

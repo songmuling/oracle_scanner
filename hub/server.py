@@ -365,6 +365,42 @@ def build_ping_targets() -> list[dict]:
     return targets
 
 
+def dispatch_single_region_ping(region_key: str) -> None:
+    online = get_online_agents()
+    if not online:
+        return
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            r = conn.execute(
+                "SELECT region_key, resolved_v4, resolved_v6, custom_v4, custom_v6, enabled FROM regions WHERE region_key=?",
+                (region_key,),
+            ).fetchone()
+        finally:
+            conn.close()
+    if not r or not r["enabled"]:
+        return
+    targets = []
+    ip4 = (r["custom_v4"] or r["resolved_v4"] or "").strip()
+    ip6 = (r["custom_v6"] or r["resolved_v6"] or "").strip()
+    if ip4:
+        targets.append({"region": r["region_key"], "ip": ip4, "family": 4, "port": 443})
+    if ip6:
+        targets.append({"region": r["region_key"], "ip": ip6, "family": 6, "port": 443})
+    if not targets:
+        return
+    for ag in online:
+        tid = f"ping_{secrets.token_hex(6)}"
+        ag["task_queue"].put({
+            "task_id": tid,
+            "type": "batch_ping",
+            "targets": targets,
+            "rounds": 6,
+            "timeout": 2.0,
+            "concurrency": 2,
+        })
+
+
 def dispatch_batch_ping_to_all() -> dict:
     online = get_online_agents()
     if not online:
@@ -957,27 +993,53 @@ class HubHandler(BaseHTTPRequestHandler):
             if not rkey:
                 self._send_json(400, {"ok": False, "error": "missing region_key"})
                 return
+            now = int(time.time())
             with DB_LOCK:
                 conn = get_conn()
                 try:
-                    conn.execute(
-                        """
-                        UPDATE regions
-                        SET custom_v4=?, custom_v6=?, tags=?, enabled=?, updated_at=?
-                        WHERE region_key=?
-                        """,
-                        (
-                            str(body.get("custom_v4", "")).strip(),
-                            str(body.get("custom_v6", "")).strip(),
-                            str(body.get("tags", "")).strip(),
-                            1 if body.get("enabled", True) else 0,
-                            int(time.time()),
-                            rkey,
-                        ),
-                    )
+                    row = conn.execute("SELECT area FROM regions WHERE region_key=?", (rkey,)).fetchone()
+                    if row and row["area"] == "CUSTOM" and ("display_name" in body or "endpoint_host" in body):
+                        dname = str(body.get("display_name", "")).strip()
+                        target = str(body.get("endpoint_host", "")).strip()
+                        v4, v6 = oracle_monitor.resolve_endpoint_ips(target, "")
+                        conn.execute(
+                            """
+                            UPDATE regions
+                            SET display_name=?, endpoint_host=?, resolved_v4=?, resolved_v6=?,
+                                tags=?, enabled=?, updated_at=?
+                            WHERE region_key=?
+                            """,
+                            (
+                                dname or rkey,
+                                target,
+                                v4 or "",
+                                v6 or "",
+                                str(body.get("tags", "")).strip(),
+                                1 if body.get("enabled", True) else 0,
+                                now,
+                                rkey,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE regions
+                            SET custom_v4=?, custom_v6=?, tags=?, enabled=?, updated_at=?
+                            WHERE region_key=?
+                            """,
+                            (
+                                str(body.get("custom_v4", "")).strip(),
+                                str(body.get("custom_v6", "")).strip(),
+                                str(body.get("tags", "")).strip(),
+                                1 if body.get("enabled", True) else 0,
+                                now,
+                                rkey,
+                            ),
+                        )
                     conn.commit()
                 finally:
                     conn.close()
+            dispatch_single_region_ping(rkey)
             self._send_json(200, {"ok": True})
             return
 
@@ -1006,6 +1068,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     conn.commit()
                 finally:
                     conn.close()
+            dispatch_single_region_ping(rkey)
             self._send_json(200, {"ok": True, "region_key": rkey, "resolved_v4": v4, "resolved_v6": v6})
             return
 
