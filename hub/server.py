@@ -241,7 +241,7 @@ def sync_regions_and_dns() -> dict:
 
     resolved_count = 0
     for row in rows:
-        v4, v6 = oracle_monitor.resolve_endpoint_ips(row["endpoint_host"])
+        v4, v6 = oracle_monitor.resolve_endpoint_ips(row["endpoint_host"], row["region_key"])
         if v4 or v6:
             resolved_count += 1
         with DB_LOCK:

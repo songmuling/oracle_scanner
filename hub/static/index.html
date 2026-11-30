@@ -102,7 +102,7 @@
 
     .custom-box { padding: 16px 18px; }
     .custom-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
-    .custom-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-top: 14px; }
+    .custom-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 14px; margin-top: 10px; }
 
     .modal-mask {
       position: fixed; inset: 0; background: rgba(0,0,0,.68); display: none;
@@ -111,15 +111,20 @@
     .modal-mask.show { display: flex; }
     .modal {
       background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-      width: 100%; max-width: 1040px; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden;
+      width: 95vw; max-width: 1320px; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden;
     }
     .modal-head {
       display: flex; justify-content: space-between; align-items: center; padding: 14px 18px;
-      background: var(--card2); border-bottom: 1px solid var(--border); font-weight: 700;
+      background: var(--card2); border-bottom: 1px solid var(--border); font-weight: 700; flex-shrink: 0;
     }
-    .modal-body { padding: 16px 18px; overflow-y: auto; }
-    .hop-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
-    .hop-table th, .hop-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; min-height: 0; }
+    .trace-card { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: visible; }
+    .hop-table { width: 100%; min-width: 0; border-collapse: collapse; font-size: 12px; margin-top: 8px; table-layout: fixed; }
+    .hop-table th, .hop-table td { padding: 6px 6px; border-bottom: 1px solid var(--border); white-space: normal; word-break: break-word; }
+    .hop-table th:nth-child(1), .hop-table td:nth-child(1) { width: 32px; }
+    .hop-table th:nth-child(2), .hop-table td:nth-child(2) { width: 135px; }
+    .hop-table th:nth-child(3), .hop-table td:nth-child(3) { width: 72px; }
+    .hop-table th:nth-child(5), .hop-table td:nth-child(5) { width: 64px; }
     pre {
       background: #090d18; border: 1px solid var(--border); padding: 12px; border-radius: 8px;
       overflow-x: auto; font-size: 12px; color: #cbd5e1;
@@ -430,7 +435,7 @@ async function openHistory(region, title) {
 
 function renderTraceCard(nodeName, resObj) {
   if (!resObj || !resObj.ok) {
-    return `<div class="card" style="padding:12px;"><b>${nodeName}</b><div class="c-bad">${(resObj && resObj.error) || '超时或失败'}</div></div>`;
+    return `<div class="trace-card"><b>${nodeName}</b><div class="c-bad">${(resObj && resObj.error) || '超时或失败'}</div></div>`;
   }
   const tr = resObj.result || resObj;
   const hops = tr.hops || [];
@@ -444,15 +449,17 @@ function renderTraceCard(nodeName, resObj) {
     </tr>
   `).join('');
   return `
-    <div class="card" style="padding:12px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div class="trace-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <b>${nodeName} (IPv${tr.family} → ${tr.ip})</b>
         <span class="badge b-open">${tr.route_tag || '常规'} · ${tr.elapsed_ms || 0}ms</span>
       </div>
-      <table class="hop-table">
-        <thead><tr><th>#</th><th>IP</th><th>RTT</th><th>ASN / 运营商</th><th>地区</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="hop-table">
+          <thead><tr><th>#</th><th>IP</th><th>RTT</th><th>ASN / 运营商</th><th>地区</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
     </div>
   `;
 }

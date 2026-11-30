@@ -84,21 +84,31 @@ def guess_area(region_key: str) -> str:
     return "OTHER"
 
 
-def resolve_endpoint_ips(host: str) -> tuple[str | None, str | None]:
+def resolve_endpoint_ips(host: str, region_key: str = "") -> tuple[str | None, str | None]:
     v4 = None
     v6 = None
-    try:
-        for res in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
-            v4 = res[4][0]
+    ds_host = f"objectstorage.{region_key}.ds.oci.customer-oci.com" if region_key else host
+
+    for h in (host, ds_host):
+        if v4:
             break
-    except OSError:
-        pass
-    try:
-        for res in socket.getaddrinfo(host, 443, socket.AF_INET6, socket.SOCK_STREAM):
-            v6 = res[4][0]
+        try:
+            for res in socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM):
+                v4 = res[4][0]
+                break
+        except OSError:
+            pass
+
+    for h in (ds_host, host):
+        if v6:
             break
-    except OSError:
-        pass
+        try:
+            for res in socket.getaddrinfo(h, 443, socket.AF_INET6, socket.SOCK_STREAM):
+                v6 = res[4][0]
+                break
+        except OSError:
+            pass
+
     return v4, v6
 
 
