@@ -294,23 +294,28 @@ function rttClass(ms, loss) {
   return 'c-bad';
 }
 
-function renderRouteBadge(routeTag) {
+function renderRouteBadge(data, regionKey, family) {
+  const routeTag = data.route_tag;
   if (!routeTag) return '';
+  const tip = [routeTag, data.route_summary, data.trace_ts ? ('更新: ' + fmtTime(data.trace_ts)) : '', '(点击查看完整跳点)'].filter(Boolean).join('\n');
+  let cls = 'rt-other';
+  let txt = routeTag.split('·').pop().trim();
   if (routeTag.includes('绕')) {
-    return `<span class="rt-tag rt-detour" title="${routeTag}">绕路</span>`;
+    cls = 'rt-detour';
+    txt = '绕路';
+  } else if (routeTag.includes('直连') || routeTag.includes('直达') || routeTag.includes('CN2') || routeTag.includes('9929')) {
+    cls = 'rt-direct';
+    txt = '直连';
   }
-  if (routeTag.includes('直连') || routeTag.includes('直达') || routeTag.includes('CN2') || routeTag.includes('9929')) {
-    return `<span class="rt-tag rt-direct" title="${routeTag}">直连</span>`;
-  }
-  return `<span class="rt-tag rt-other" title="${routeTag}">${routeTag.split('·').pop().trim()}</span>`;
+  return `<span class="rt-tag ${cls}" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">${txt}</span>`;
 }
 
-function renderCell(data) {
+function renderCell(data, regionKey, family) {
   if (!data) return '<span class="c-na">-</span>';
   const cls = rttClass(data.median_ms, data.loss_pct);
   const rttTxt = data.median_ms !== null && data.median_ms !== undefined ? `${data.median_ms} ms` : '超时';
   const sub = `丢包 ${data.loss_pct}%` + (data.jitter_ms !== null && data.jitter_ms !== undefined ? ` · 抖动 ${data.jitter_ms}` : '');
-  const rtBadge = renderRouteBadge(data.route_tag);
+  const rtBadge = renderRouteBadge(data, regionKey, family);
   return `<div class="rtt-box"><div class="rtt-line"><span class="rtt-main ${cls}">${rttTxt}</span>${rtBadge}</div><span class="rtt-sub">${sub}</span></div>`;
 }
 
@@ -409,7 +414,7 @@ function renderTable() {
     let cols = '';
     agents.forEach(a => {
       const m = (STATE.matrix[r.region_key] || {})[a.node_name] || {};
-      cols += `<td>${renderCell(m['4'])}</td><td>${renderCell(m['6'])}</td>`;
+      cols += `<td>${renderCell(m['4'], r.region_key, 4)}</td><td>${renderCell(m['6'], r.region_key, 6)}</td>`;
     });
 
     const delBtn = r.area === 'CUSTOM'
@@ -534,6 +539,26 @@ function renderTraceCard(nodeName, resObj) {
       </div>
     </div>
   `;
+}
+
+async function openCachedTrace(region, family) {
+  document.getElementById('traceTitle').textContent = `缓存路由详情: ${region} (IPv${family})`;
+  document.getElementById('traceBody').innerHTML = '<div>⏳ 加载缓存路由...</div>';
+  openModal('traceModal');
+  const res = await fetch(`/api/traceroute/cached?region=${encodeURIComponent(region)}&family=${family}`);
+  const data = await res.json();
+  const nodes = data.nodes || {};
+  const keys = Object.keys(nodes).sort();
+  if (!keys.length) {
+    runTraceroute(region, family);
+    return;
+  }
+  const bar = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+    <span style="font-size:12px;color:var(--muted);">当前展示为最近一次缓存的路由跳点</span>
+    <button class="sm primary" onclick="runTraceroute('${region}', ${family})">🔄 重新实时追踪</button>
+  </div>`;
+  document.getElementById('traceBody').innerHTML =
+    bar + `<div class="custom-grid">${keys.map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
 }
 
 async function runTraceroute(region, family) {

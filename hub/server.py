@@ -694,7 +694,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     ).fetchall()
                     trace_rows = conn.execute(
                         """
-                        SELECT tr.region_key, tr.node_name, tr.family, tr.route_tag, tr.ts
+                        SELECT tr.region_key, tr.node_name, tr.family, tr.route_tag, tr.ts, tr.hops_json
                         FROM traceroute_cache tr
                         INNER JOIN (
                             SELECT region_key, node_name, family, MAX(id) AS max_id
@@ -712,8 +712,27 @@ class HubHandler(BaseHTTPRequestHandler):
 
             trace_map: dict[tuple[str, str, str], dict] = {}
             for tr in trace_rows:
+                summary = ""
+                try:
+                    hops = json.loads(tr["hops_json"] or "[]")
+                    segs = []
+                    for h in hops:
+                        if not h.get("ip") or h["ip"] == "*":
+                            continue
+                        cname = h.get("country_name") or h.get("country") or ""
+                        org = (h.get("as_org") or "").split()[0] if h.get("as_org") else ""
+                        if h.get("asn") and h["asn"] in geo.KNOWN_ASN_LABELS:
+                            org = geo.KNOWN_ASN_LABELS[h["asn"]]
+                        lbl = f"{cname}({org})" if (cname and org) else (cname or org)
+                        if lbl and (not segs or segs[-1] != lbl):
+                            segs.append(lbl)
+                    if segs:
+                        summary = " → ".join(segs[:6]) + (f" ({len(hops)}跳)" if hops else "")
+                except Exception:
+                    pass
                 trace_map[(tr["region_key"], tr["node_name"], str(tr["family"]))] = {
                     "route_tag": tr["route_tag"] or "",
+                    "route_summary": summary,
                     "trace_ts": tr["ts"],
                 }
 
@@ -733,6 +752,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "loss_pct": row["loss_pct"],
                     "error": row["error"],
                     "route_tag": tinfo.get("route_tag", ""),
+                    "route_summary": tinfo.get("route_summary", ""),
                     "trace_ts": tinfo.get("trace_ts", 0),
                 }
 
@@ -771,6 +791,45 @@ class HubHandler(BaseHTTPRequestHandler):
                 finally:
                     conn.close()
             self._send_json(200, {"ok": True, "region": region, "hours": hours, "series": rows})
+            return
+
+        if path == "/api/traceroute/cached":
+            region = (qs.get("region") or [""])[0]
+            family = int((qs.get("family") or ["4"])[0])
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT tr.*
+                        FROM traceroute_cache tr
+                        INNER JOIN (
+                            SELECT node_name, MAX(id) AS max_id
+                            FROM traceroute_cache
+                            WHERE region_key = ? AND family = ?
+                            GROUP BY node_name
+                        ) t ON tr.id = t.max_id
+                        ORDER BY tr.node_name
+                        """,
+                        (region, family),
+                    ).fetchall()
+                finally:
+                    conn.close()
+            nodes = {}
+            for r in rows:
+                nodes[r["node_name"]] = {
+                    "ok": True,
+                    "result": {
+                        "ip": r["target_ip"],
+                        "family": r["family"],
+                        "reached": bool(r["reached"]),
+                        "elapsed_ms": r["elapsed_ms"],
+                        "route_tag": r["route_tag"],
+                        "ts": r["ts"],
+                        "hops": json.loads(r["hops_json"] or "[]"),
+                    },
+                }
+            self._send_json(200, {"ok": True, "region": region, "family": family, "nodes": nodes})
             return
 
         self._send_json(404, {"error": "not_found"})
