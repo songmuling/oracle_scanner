@@ -839,6 +839,9 @@ function closeGearMenu() {
 document.addEventListener('click', (e) => {
   const wrap = document.getElementById('gearWrap');
   if (wrap && !wrap.contains(e.target)) closeGearMenu();
+  if (e.target && e.target.classList && e.target.classList.contains('modal-mask')) {
+    closeModal(e.target.id);
+  }
 });
 
 fetchOverview();
