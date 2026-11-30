@@ -42,7 +42,23 @@
     }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
     .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
-    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .actions { position: relative; display: flex; align-items: center; }
+    .gear-btn {
+      padding: 6px 10px; border-radius: 999px; font-size: 14px; line-height: 1;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .gear-menu {
+      position: absolute; right: 0; top: calc(100% + 8px); min-width: 200px;
+      background: var(--card2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 6px; box-shadow: 0 12px 30px rgba(0,0,0,.45); display: none; z-index: 500;
+      flex-direction: column; gap: 4px;
+    }
+    .gear-menu.show { display: flex; }
+    .gear-menu button {
+      width: 100%; text-align: left; border: none; background: transparent;
+      padding: 8px 10px; border-radius: 7px; font-size: 13px;
+    }
+    .gear-menu button:hover { background: rgba(59,130,246,.16); }
     button {
       cursor: pointer; border: 1px solid var(--border); background: var(--card2); color: var(--text);
       padding: 7px 13px; border-radius: 8px; font-size: 13px; font-weight: 500; transition: .15s;
@@ -145,12 +161,18 @@
       <div class="title">🌐 Oracle Cloud 双线双栈质量监控站</div>
       <div class="status-line" id="statusLine">加载中...</div>
     </div>
-    <div class="agents-bar" id="agentsBar"></div>
-    <div class="actions">
-      <button class="primary" id="btnProbeNow" onclick="triggerProbeNow()">⚡ 立即全量测速</button>
-      <button id="btnBackfill" onclick="triggerBackfill()">🧭 补全路由标签</button>
-      <button id="btnSignup" onclick="triggerSignupCheck()">🔍 刷新可注册区</button>
-      <button onclick="openAgentModal()">🤖 接入 Agent</button>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div class="agents-bar" id="agentsBar"></div>
+      <div class="actions" id="gearWrap">
+        <button class="gear-btn" onclick="toggleGearMenu(event)" title="操作与设置">⚙️</button>
+        <div class="gear-menu" id="gearMenu">
+          <button id="btnProbeNow" onclick="closeGearMenu();triggerProbeNow()">⚡ 立即全量测速</button>
+          <button id="btnBackfill" onclick="closeGearMenu();triggerBackfill()">🧭 补全路由标签</button>
+          <button id="btnSignup" onclick="closeGearMenu();triggerSignupCheck()">🔍 刷新可注册区</button>
+          <button onclick="closeGearMenu();openAddCustomModal()">➕ 添加自定义服务器</button>
+          <button onclick="closeGearMenu();openAgentModal()">🤖 接入 Agent</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -168,7 +190,6 @@
       <div class="tab" data-area="CUSTOM" onclick="setArea('CUSTOM')">⭐ 自定义</div>
     </div>
     <div class="filters">
-      <button class="sm primary" onclick="openAddCustomModal()">+ 添加自定义服务器</button>
       <select id="sortMode" onchange="renderTable()">
         <option value="latency">按综合延迟排序</option>
         <option value="name">按大区名称排序</option>
@@ -794,8 +815,24 @@ function closeModal(id) {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    closeGearMenu();
     document.querySelectorAll('.modal-mask.show').forEach(el => closeModal(el.id));
   }
+});
+
+function toggleGearMenu(e) {
+  e.stopPropagation();
+  document.getElementById('gearMenu').classList.toggle('show');
+}
+
+function closeGearMenu() {
+  const m = document.getElementById('gearMenu');
+  if (m) m.classList.remove('show');
+}
+
+document.addEventListener('click', (e) => {
+  const wrap = document.getElementById('gearWrap');
+  if (wrap && !wrap.contains(e.target)) closeGearMenu();
 });
 
 fetchOverview();
