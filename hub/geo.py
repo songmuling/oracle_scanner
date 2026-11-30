@@ -157,7 +157,13 @@ class GeoResolver:
 def classify_route(region_key: str, countries: set[str], asns: set[int], hops: list[dict]) -> str:
     if not hops:
         return "未知"
-    is_apac = region_key.startswith("ap-") or region_key.startswith("il-")
+    apac_countries = {"JP", "KR", "SG", "HK", "TW", "MY", "ID", "TH", "VN", "PH", "IN", "AU", "NZ"}
+    dest_country = ""
+    for h in reversed(hops):
+        if h.get("country") and h["country"] != "LAN":
+            dest_country = h["country"]
+            break
+    is_apac = region_key.startswith("ap-") or region_key.startswith("il-") or (dest_country in apac_countries)
     rtts = [h["rtt_ms"] for h in hops if h.get("rtt_ms") is not None]
     max_rtt = max(rtts) if rtts else 0.0
 

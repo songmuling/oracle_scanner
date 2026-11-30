@@ -112,6 +112,19 @@ def resolve_endpoint_ips(host: str, region_key: str = "") -> tuple[str | None, s
     return v4, v6
 
 
+def resolve_single_family(target: str, family: int) -> str | None:
+    target = (target or "").strip()
+    if not target:
+        return None
+    af = socket.AF_INET6 if family == 6 else socket.AF_INET
+    try:
+        for res in socket.getaddrinfo(target, 443, af, socket.SOCK_STREAM):
+            return res[4][0]
+    except OSError:
+        return None
+    return None
+
+
 def fetch_public_ip_ranges() -> dict:
     """
     拉取 Oracle 官方 public_ip_ranges.json，返回 {region_key: {"cidrs_v4": [...], "cidrs_v6": [...]}}

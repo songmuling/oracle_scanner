@@ -230,7 +230,8 @@
       <input type="hidden" id="editIsCustom" />
       <div id="editCustomFields" style="display:none;flex-direction:column;gap:10px;margin-bottom:10px;">
         <label>服务器名称<br/><input id="editCustomName" style="width:100%;margin-top:4px;" /></label>
-        <label>域名或 IPv4 / IPv6<br/><input id="editCustomTarget" style="width:100%;margin-top:4px;" /></label>
+        <label>IPv4 地址或域名（留空不测 IPv4）<br/><input id="editCustomV4" style="width:100%;margin-top:4px;" placeholder="例如 v4.example.com 或 1.2.3.4" /></label>
+        <label>IPv6 地址或域名（留空不测 IPv6）<span style="float:right;font-size:12px;color:var(--accent);cursor:pointer;" onclick="copyV4ToV6('editCustomV4','editCustomV6')">同 IPv4</span><br/><input id="editCustomV6" style="width:100%;margin-top:4px;" placeholder="例如 v6.example.com 或 2603:..." /></label>
       </div>
       <div id="editOracleFields" style="display:flex;flex-direction:column;gap:10px;margin-bottom:10px;">
         <label>自定义 IPv4（留空则使用官方域名解析）<br/><input id="editV4" style="width:100%;margin-top:4px;" placeholder="例如 140.238.x.x" /></label>
@@ -255,9 +256,10 @@
     <div class="modal-body">
       <div style="display:flex;flex-direction:column;gap:10px;">
         <label>服务器名称<br/><input id="customAddName" style="width:100%;margin-top:4px;" placeholder="例如：搬瓦工-美西 / 香港BGP" /></label>
-        <label>域名或 IPv4 / IPv6<br/><input id="customAddTarget" style="width:100%;margin-top:4px;" placeholder="例如：jp.example.com 或 1.2.3.4" /></label>
+        <label>IPv4 地址或域名（留空不测 IPv4）<br/><input id="customAddV4" style="width:100%;margin-top:4px;" placeholder="例如：v4.example.com 或 1.2.3.4" /></label>
+        <label>IPv6 地址或域名（留空不测 IPv6）<span style="float:right;font-size:12px;color:var(--accent);cursor:pointer;" onclick="copyV4ToV6('customAddV4','customAddV6')">同 IPv4</span><br/><input id="customAddV6" style="width:100%;margin-top:4px;" placeholder="例如：v6.example.com 或 2603:..." /></label>
         <label>备注标签（可选）<br/><input id="customAddTags" style="width:100%;margin-top:4px;" placeholder="例如：主力机, CN2" /></label>
-        <button class="primary" onclick="saveCustomServer()">确认添加</button>
+        <button class="primary" onclick="saveCustomServer()">确认添加并立即测速</button>
       </div>
     </div>
   </div>
@@ -549,7 +551,7 @@ async function runTraceroute(region, family) {
   }
   const nodes = data.nodes || {};
   document.getElementById('traceBody').innerHTML =
-    `<div class="custom-grid">${Object.keys(nodes).map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
+    `<div class="custom-grid">${Object.keys(nodes).sort().map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
   fetchOverview();
 }
 
@@ -572,7 +574,8 @@ async function runCustomProbe() {
       return;
     }
     let html = '';
-    for (const [nodeName, obj] of Object.entries(data.nodes || {})) {
+    for (const nodeName of Object.keys(data.nodes || {}).sort()) {
+      const obj = data.nodes[nodeName];
       if (!obj.ok) {
         html += `<div class="card" style="padding:12px;"><b>${nodeName}</b>: <span class="c-bad">${obj.error}</span></div>`;
         continue;
@@ -604,7 +607,8 @@ function openEdit(rkey) {
   document.getElementById('editCustomFields').style.display = isCustom ? 'flex' : 'none';
   document.getElementById('editOracleFields').style.display = isCustom ? 'none' : 'flex';
   document.getElementById('editCustomName').value = r.display_name || '';
-  document.getElementById('editCustomTarget').value = r.endpoint_host || '';
+  document.getElementById('editCustomV4').value = r.custom_v4 || (!r.custom_v6 ? (r.endpoint_host || '') : '');
+  document.getElementById('editCustomV6').value = r.custom_v6 || '';
   document.getElementById('editV4').value = r.custom_v4 || '';
   document.getElementById('editV6').value = r.custom_v6 || '';
   document.getElementById('editTags').value = r.tags || '';
@@ -621,7 +625,8 @@ async function saveRegionEdit() {
   };
   if (isCustom) {
     body.display_name = document.getElementById('editCustomName').value.trim();
-    body.endpoint_host = document.getElementById('editCustomTarget').value.trim();
+    body.custom_v4 = document.getElementById('editCustomV4').value.trim();
+    body.custom_v6 = document.getElementById('editCustomV6').value.trim();
   } else {
     body.custom_v4 = document.getElementById('editV4').value.trim();
     body.custom_v6 = document.getElementById('editV6').value.trim();
@@ -653,22 +658,28 @@ docker compose up -d</pre>
   document.getElementById('agentModal').classList.add('show');
 }
 
+function copyV4ToV6(srcId, dstId) {
+  document.getElementById(dstId).value = document.getElementById(srcId).value.trim();
+}
+
 function openAddCustomModal() {
   document.getElementById('customAddName').value = '';
-  document.getElementById('customAddTarget').value = '';
+  document.getElementById('customAddV4').value = '';
+  document.getElementById('customAddV6').value = '';
   document.getElementById('customAddTags').value = '';
   document.getElementById('addCustomModal').classList.add('show');
 }
 
 async function saveCustomServer() {
   const name = document.getElementById('customAddName').value.trim();
-  const target = document.getElementById('customAddTarget').value.trim();
+  const custom_v4 = document.getElementById('customAddV4').value.trim();
+  const custom_v6 = document.getElementById('customAddV6').value.trim();
   const tags = document.getElementById('customAddTags').value.trim();
-  if (!name || !target) { alert('请填写名称和 IP / 域名'); return; }
+  if (!name || (!custom_v4 && !custom_v6)) { alert('请填写名称，并至少填写 IPv4 或 IPv6 其中一项'); return; }
   const res = await fetch('/api/region/add_custom', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, target, tags })
+    body: JSON.stringify({ name, custom_v4, custom_v6, tags })
   });
   const data = await res.json();
   if (!data.ok) { alert(data.error || '添加失败'); return; }

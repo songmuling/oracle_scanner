@@ -237,15 +237,37 @@ def sync_regions_and_dns() -> dict:
                     )
                     discovered += 1
             conn.commit()
-            rows = conn.execute("SELECT region_key, endpoint_host FROM regions WHERE enabled=1").fetchall()
+            rows = conn.execute("SELECT region_key, area, endpoint_host, custom_v4, custom_v6 FROM regions WHERE enabled=1").fetchall()
         finally:
             conn.close()
 
     resolved_count = 0
     for row in rows:
+        if row["area"] == "CUSTOM":
+            in4 = (row["custom_v4"] or "").strip()
+            in6 = (row["custom_v6"] or "").strip()
+            # 兼容早期仅填了 endpoint_host 的自定义节点
+            if not in4 and not in6 and row["endpoint_host"]:
+                v4, v6 = oracle_monitor.resolve_endpoint_ips(row["endpoint_host"], "")
+            else:
+                v4 = oracle_monitor.resolve_single_family(in4, 4) if in4 else ""
+                v6 = oracle_monitor.resolve_single_family(in6, 6) if in6 else ""
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        "UPDATE regions SET resolved_v4=?, resolved_v6=?, updated_at=? WHERE region_key=?",
+                        (v4 or "", v6 or "", now, row["region_key"]),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            if v4 or v6:
+                resolved_count += 1
+            continue
+
         ep = row["endpoint_host"]
-        # 如果 endpoint_host 本身是 IPv4/IPv6（如自定义服务器直接填了 IP），直接识别
-        v4, v6 = oracle_monitor.resolve_endpoint_ips(ep, row["region_key"] if row["area"] != "CUSTOM" else "")
+        v4, v6 = oracle_monitor.resolve_endpoint_ips(ep, row["region_key"])
         if v4 or v6:
             resolved_count += 1
         with DB_LOCK:
@@ -341,6 +363,12 @@ def get_online_agents() -> list[dict]:
     return out
 
 
+def _region_target_ips(r) -> tuple[str, str]:
+    if r["area"] == "CUSTOM":
+        return (r["resolved_v4"] or "").strip(), (r["resolved_v6"] or "").strip()
+    return (r["custom_v4"] or r["resolved_v4"] or "").strip(), (r["custom_v6"] or r["resolved_v6"] or "").strip()
+
+
 def build_ping_targets() -> list[dict]:
     targets = []
     with DB_LOCK:
@@ -348,7 +376,7 @@ def build_ping_targets() -> list[dict]:
         try:
             rows = conn.execute(
                 """
-                SELECT region_key, resolved_v4, resolved_v6, custom_v4, custom_v6
+                SELECT region_key, area, resolved_v4, resolved_v6, custom_v4, custom_v6
                 FROM regions WHERE enabled=1
                 """
             ).fetchall()
@@ -356,8 +384,7 @@ def build_ping_targets() -> list[dict]:
             conn.close()
 
     for r in rows:
-        ip4 = (r["custom_v4"] or r["resolved_v4"] or "").strip()
-        ip6 = (r["custom_v6"] or r["resolved_v6"] or "").strip()
+        ip4, ip6 = _region_target_ips(r)
         if ip4:
             targets.append({"region": r["region_key"], "ip": ip4, "family": 4, "port": 443})
         if ip6:
@@ -373,7 +400,7 @@ def dispatch_single_region_ping(region_key: str) -> None:
         conn = get_conn()
         try:
             r = conn.execute(
-                "SELECT region_key, resolved_v4, resolved_v6, custom_v4, custom_v6, enabled FROM regions WHERE region_key=?",
+                "SELECT region_key, area, resolved_v4, resolved_v6, custom_v4, custom_v6, enabled FROM regions WHERE region_key=?",
                 (region_key,),
             ).fetchone()
         finally:
@@ -381,8 +408,7 @@ def dispatch_single_region_ping(region_key: str) -> None:
     if not r or not r["enabled"]:
         return
     targets = []
-    ip4 = (r["custom_v4"] or r["resolved_v4"] or "").strip()
-    ip6 = (r["custom_v6"] or r["resolved_v6"] or "").strip()
+    ip4, ip6 = _region_target_ips(r)
     if ip4:
         targets.append({"region": r["region_key"], "ip": ip4, "family": 4, "port": 443})
     if ip6:
@@ -630,20 +656,23 @@ class HubHandler(BaseHTTPRequestHandler):
         if path == "/api/overview":
             now = time.time()
             with AGENTS_LOCK:
-                agents_list = [
-                    {
-                        "agent_id": a["agent_id"],
-                        "node_name": a["node_name"],
-                        "version": a["version"],
-                        "arch": a["arch"],
-                        "os": a["os"],
-                        "use_mark": a["use_mark"],
-                        "remote_ip": a["remote_ip"],
-                        "last_seen": int(a["last_seen"]),
-                        "online": (now - a["last_seen"]) <= 45,
-                    }
-                    for a in AGENTS.values()
-                ]
+                agents_list = sorted(
+                    [
+                        {
+                            "agent_id": a["agent_id"],
+                            "node_name": a["node_name"],
+                            "version": a["version"],
+                            "arch": a["arch"],
+                            "os": a["os"],
+                            "use_mark": a["use_mark"],
+                            "remote_ip": a["remote_ip"],
+                            "last_seen": int(a["last_seen"]),
+                            "online": (now - a["last_seen"]) <= 45,
+                        }
+                        for a in AGENTS.values()
+                    ],
+                    key=lambda x: x["node_name"],
+                )
 
             with DB_LOCK:
                 conn = get_conn()
@@ -891,7 +920,8 @@ class HubHandler(BaseHTTPRequestHandler):
                     finally:
                         conn.close()
                 if r:
-                    custom_ip = (r["custom_v6"] or r["resolved_v6"]) if family == 6 else (r["custom_v4"] or r["resolved_v4"])
+                    ip4, ip6 = _region_target_ips(r)
+                    custom_ip = ip6 if family == 6 else ip4
 
             if not custom_ip:
                 self._send_json(400, {"ok": False, "error": f"该区域暂无可用 IPv{family} 地址"})
@@ -998,20 +1028,25 @@ class HubHandler(BaseHTTPRequestHandler):
                 conn = get_conn()
                 try:
                     row = conn.execute("SELECT area FROM regions WHERE region_key=?", (rkey,)).fetchone()
-                    if row and row["area"] == "CUSTOM" and ("display_name" in body or "endpoint_host" in body):
+                    if row and row["area"] == "CUSTOM" and ("display_name" in body or "custom_v4" in body or "custom_v6" in body):
                         dname = str(body.get("display_name", "")).strip()
-                        target = str(body.get("endpoint_host", "")).strip()
-                        v4, v6 = oracle_monitor.resolve_endpoint_ips(target, "")
+                        in4 = str(body.get("custom_v4", "")).strip()
+                        in6 = str(body.get("custom_v6", "")).strip()
+                        v4 = oracle_monitor.resolve_single_family(in4, 4) if in4 else ""
+                        v6 = oracle_monitor.resolve_single_family(in6, 6) if in6 else ""
+                        ep_disp = " / ".join(x for x in (in4, in6) if x)
                         conn.execute(
                             """
                             UPDATE regions
-                            SET display_name=?, endpoint_host=?, resolved_v4=?, resolved_v6=?,
-                                tags=?, enabled=?, updated_at=?
+                            SET display_name=?, endpoint_host=?, custom_v4=?, custom_v6=?,
+                                resolved_v4=?, resolved_v6=?, tags=?, enabled=?, updated_at=?
                             WHERE region_key=?
                             """,
                             (
                                 dname or rkey,
-                                target,
+                                ep_disp,
+                                in4,
+                                in6,
                                 v4 or "",
                                 v6 or "",
                                 str(body.get("tags", "")).strip(),
@@ -1045,13 +1080,16 @@ class HubHandler(BaseHTTPRequestHandler):
 
         if path == "/api/region/add_custom":
             name = str(body.get("name", "")).strip()
-            target = str(body.get("target", "")).strip()
+            in4 = str(body.get("custom_v4", "")).strip()
+            in6 = str(body.get("custom_v6", "")).strip()
             tags = str(body.get("tags", "")).strip()
-            if not name or not target:
-                self._send_json(400, {"ok": False, "error": "请填写名称和 IP / 域名"})
+            if not name or (not in4 and not in6):
+                self._send_json(400, {"ok": False, "error": "请填写名称，并至少填写 IPv4 或 IPv6 其中一项"})
                 return
             rkey = f"custom_{secrets.token_hex(4)}"
-            v4, v6 = oracle_monitor.resolve_endpoint_ips(target, "")
+            v4 = oracle_monitor.resolve_single_family(in4, 4) if in4 else ""
+            v6 = oracle_monitor.resolve_single_family(in6, 6) if in6 else ""
+            ep_disp = " / ".join(x for x in (in4, in6) if x)
             now = int(time.time())
             with DB_LOCK:
                 conn = get_conn()
@@ -1060,10 +1098,11 @@ class HubHandler(BaseHTTPRequestHandler):
                         """
                         INSERT INTO regions(
                             region_key, display_name, area, endpoint_host,
-                            resolved_v4, resolved_v6, is_signup_available, tags, enabled, updated_at
-                        ) VALUES(?, ?, 'CUSTOM', ?, ?, ?, 0, ?, 1, ?)
+                            custom_v4, custom_v6, resolved_v4, resolved_v6,
+                            is_signup_available, tags, enabled, updated_at
+                        ) VALUES(?, ?, 'CUSTOM', ?, ?, ?, ?, ?, 0, ?, 1, ?)
                         """,
-                        (rkey, name, target, v4 or "", v6 or "", tags or "自定义", now),
+                        (rkey, name, ep_disp, in4, in6, v4 or "", v6 or "", tags or "自定义", now),
                     )
                     conn.commit()
                 finally:
