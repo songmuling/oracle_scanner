@@ -170,17 +170,32 @@ def classify_return_route(region_key: str, countries: set[str], asns: set[int], 
         backbone = "169"
 
     rtts = [float(h["rtt_ms"]) for h in hops if h.get("ip") != "*" and h.get("rtt_ms") is not None]
-    final_rtt = rtts[-1] if rtts else 0.0
+    cn_rtts = [float(h["rtt_ms"]) for h in hops if h.get("ip") != "*" and h.get("country") == "CN" and h.get("rtt_ms") is not None]
+    eff_rtt = min(cn_rtts) if cn_rtts else (rtts[-1] if rtts else 0.0)
+
     src_country = ""
     for h in hops:
         if h.get("ip") != "*" and h.get("country") and h["country"] != "LAN":
             src_country = h["country"]
             break
+    transit = {c for c in countries if c and c not in ("CN", src_country)}
     src_is_us = (src_country in US_COUNTRIES) or ("us" in region_key.lower()) or ("美国" in region_key)
+
     if src_is_us:
-        state = "绕路" if (countries & EU_COUNTRIES) or final_rtt >= 270 else "直连"
+        real_transit = transit - EU_COUNTRIES if (eff_rtt > 0 and eff_rtt < 260) else transit
+        if (countries & EU_COUNTRIES and (eff_rtt == 0 or eff_rtt >= 260)) or eff_rtt >= 270:
+            state = "绕路"
+        elif real_transit:
+            state = "中转"
+        else:
+            state = "直连"
     else:
-        state = "绕路" if (countries & (US_EU_COUNTRIES if final_rtt >= 115 else set())) or final_rtt >= 150 else "直连"
+        if (transit & US_EU_COUNTRIES and eff_rtt >= 115) or eff_rtt >= 140:
+            state = "绕路"
+        elif transit:
+            state = "中转"
+        else:
+            state = "直连"
 
     return f"{backbone} · {state}" if backbone else state
 
