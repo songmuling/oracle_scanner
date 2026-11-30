@@ -181,28 +181,27 @@ def classify_route(region_key: str, countries: set[str], asns: set[int], hops: l
             return "绕路"
         if countries & US_EU_COUNTRIES:
             return "绕路"
-        if final_rtt > 0 or countries:
-            return "直连"
-        return ""
+        return "直连"
 
     if is_eu:
-        if countries & US_COUNTRIES:
+        if (countries & US_COUNTRIES) or final_rtt >= 265:
             return "绕路"
-        return ""
+        return "直连"
 
     if is_na:
-        if countries & EU_COUNTRIES:
+        # 经欧洲绕道北美物理延迟通常 >= 260ms；排除 Arelion(SE) 在美国节点的 GeoIP 误标
+        if (countries & EU_COUNTRIES) and (final_rtt == 0 or final_rtt >= 260):
             return "绕路"
-        if final_rtt > 0 and final_rtt < 210:
-            return "直连"
-        return ""
+        if final_rtt >= 270:
+            return "绕路"
+        return "直连"
 
     if is_sa_mea:
         if (countries & EU_COUNTRIES) and not region_key.startswith("me-"):
             return "绕路"
-        return ""
+        return "直连"
 
-    return ""
+    return "直连"
 
 
 def download_mmdb_files(data_dir: str) -> dict:
