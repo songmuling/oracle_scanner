@@ -187,14 +187,15 @@ def classify_route(region_key: str, countries: set[str], asns: set[int], hops: l
         tags.append("移动CMI")
 
     if is_apac:
+        is_jp_dest = (dest_country == "JP") or ("ap-tokyo" in region_key) or ("ap-osaka" in region_key)
         if countries & US_COUNTRIES:
             tags.append("绕美")
         elif countries & EU_COUNTRIES:
             tags.append("绕欧")
-        elif 2914 in asns and "ap-tokyo" not in region_key and "ap-osaka" not in region_key:
+        elif 2914 in asns and not is_jp_dest:
             tags.append("经NTT")
         elif countries and not (countries & US_EU_COUNTRIES):
-            if max_rtt > 0 and max_rtt < 120:
+            if max_rtt > 0 and max_rtt < 180:
                 tags.append("直连")
     elif is_eu:
         if countries & US_COUNTRIES:

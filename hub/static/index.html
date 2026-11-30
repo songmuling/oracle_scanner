@@ -396,11 +396,12 @@ function renderTable() {
 
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = rows.map(r => {
+    const hasCustomTags = !!(r.tags && r.tags.trim());
     const signupBadge = r.area === 'CUSTOM'
-      ? '<span class="badge b-tag">自定义</span>'
+      ? (hasCustomTags ? '' : '<span class="badge b-tag">自定义</span>')
       : (r.is_signup_available
         ? '<span class="badge b-open">可注册</span>'
-        : '<span class="badge b-closed">受限/未开放</span>');
+        : '<span class="badge b-closed">未开放</span>');
     const tagBadges = (r.tags || '').split(',').map(s => s.trim()).filter(Boolean)
       .map(t => `<span class="badge b-tag">${t}</span>`).join('');
 
