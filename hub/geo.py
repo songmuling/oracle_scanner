@@ -158,12 +158,19 @@ def classify_route(region_key: str, countries: set[str], asns: set[int], hops: l
     if not hops:
         return "未知"
     apac_countries = {"JP", "KR", "SG", "HK", "TW", "MY", "ID", "TH", "VN", "PH", "IN", "AU", "NZ"}
+    eu_dest_countries = EU_COUNTRIES
+    us_dest_countries = US_COUNTRIES
     dest_country = ""
     for h in reversed(hops):
         if h.get("country") and h["country"] != "LAN":
             dest_country = h["country"]
             break
+
     is_apac = region_key.startswith("ap-") or region_key.startswith("il-") or (dest_country in apac_countries)
+    is_eu = region_key.startswith(("eu-", "uk-")) or (dest_country in eu_dest_countries)
+    is_na = region_key.startswith(("us-", "ca-", "mx-")) or (dest_country in us_dest_countries)
+    is_sa_mea = region_key.startswith(("sa-", "me-", "af-"))
+
     rtts = [h["rtt_ms"] for h in hops if h.get("rtt_ms") is not None]
     max_rtt = max(rtts) if rtts else 0.0
 
@@ -189,6 +196,23 @@ def classify_route(region_key: str, countries: set[str], asns: set[int], hops: l
         elif countries and not (countries & US_EU_COUNTRIES):
             if max_rtt > 0 and max_rtt < 120:
                 tags.append("直连")
+    elif is_eu:
+        if countries & US_COUNTRIES:
+            tags.append("绕美")
+        elif countries:
+            tags.append("直达" if max_rtt < 220 else "常规")
+    elif is_na:
+        if countries & EU_COUNTRIES:
+            tags.append("绕欧")
+        elif countries:
+            tags.append("直达" if max_rtt < 220 else "常规")
+    elif is_sa_mea:
+        if countries & EU_COUNTRIES and not region_key.startswith("me-"):
+            tags.append("绕欧")
+        elif countries & US_COUNTRIES:
+            tags.append("经美")
+        elif countries:
+            tags.append("直达" if max_rtt < 240 else "常规")
     else:
         if countries:
             tags.append("直达" if max_rtt < 220 else "常规")
