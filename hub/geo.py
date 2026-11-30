@@ -174,34 +174,40 @@ def classify_route(region_key: str, countries: set[str], asns: set[int], hops: l
     is_na = region_key.startswith(("us-", "ca-", "mx-")) or (dest_country in US_COUNTRIES)
     is_sa_mea = region_key.startswith(("sa-", "me-", "af-"))
 
+    # 第三国集合（剔除出发地 CN 与目的地国）
+    transit = {c for c in countries if c and c not in ("CN", dest_country)}
+
     if is_apac:
+        # 物理延迟 < 115ms 排除 NTT(US) 等跨国骨干 GeoIP 误标
         if final_rtt > 0 and final_rtt < 115:
-            return "直连"
+            real_transit = transit - US_EU_COUNTRIES
+            return "中转" if real_transit else "直连"
         if final_rtt >= 140:
             return "绕路"
-        if countries & US_EU_COUNTRIES:
+        if transit & US_EU_COUNTRIES:
             return "绕路"
-        return "直连"
+        return "中转" if transit else "直连"
 
     if is_eu:
         if (countries & US_COUNTRIES) or final_rtt >= 265:
             return "绕路"
-        return "直连"
+        return "中转" if transit else "直连"
 
     if is_na:
-        # 经欧洲绕道北美物理延迟通常 >= 260ms；排除 Arelion(SE) 在美国节点的 GeoIP 误标
+        # 经欧洲绕道北美物理延迟通常 >= 260ms；排除 Arelion(SE) 在美西节点的 GeoIP 误标
         if (countries & EU_COUNTRIES) and (final_rtt == 0 or final_rtt >= 260):
             return "绕路"
         if final_rtt >= 270:
             return "绕路"
-        return "直连"
+        real_transit = transit - (EU_COUNTRIES if (final_rtt > 0 and final_rtt < 260) else set())
+        return "中转" if real_transit else "直连"
 
     if is_sa_mea:
         if (countries & EU_COUNTRIES) and not region_key.startswith("me-"):
             return "绕路"
-        return "直连"
+        return "中转" if transit else "直连"
 
-    return "直连"
+    return "中转" if transit else "直连"
 
 
 def download_mmdb_files(data_dir: str) -> dict:

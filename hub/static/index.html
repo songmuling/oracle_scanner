@@ -115,6 +115,7 @@
     .rtt-sub { font-size: 11px; color: var(--muted); }
     .rt-tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 600; cursor: help; }
     .rt-direct { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
+    .rt-transit { background: rgba(245,158,11,.18); color: #fbbf24; border: 1px solid rgba(245,158,11,.35); }
     .rt-detour { background: rgba(239,68,68,.18); color: #f87171; border: 1px solid rgba(239,68,68,.35); }
     .rt-other { background: rgba(142,160,194,.14); color: #cbd5e1; border: 1px solid var(--border); }
     .c-good { color: var(--green); }
@@ -326,6 +327,9 @@ function renderRouteBadge(data, regionKey, family) {
   const tip = [routeTag, data.route_summary, data.trace_ts ? ('更新: ' + fmtTime(data.trace_ts)) : '', '(点击查看完整跳点)'].filter(Boolean).join('\n');
   if (routeTag.includes('绕')) {
     return `<span class="rt-tag rt-detour" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">绕路</span>`;
+  }
+  if (routeTag.includes('中转')) {
+    return `<span class="rt-tag rt-transit" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">中转</span>`;
   }
   if (routeTag.includes('直连') || routeTag.includes('直达') || routeTag.includes('CN2') || routeTag.includes('9929')) {
     return `<span class="rt-tag rt-direct" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">直连</span>`;
@@ -600,11 +604,13 @@ function renderTraceCard(nodeName, resObj) {
       <td>${h.country_name || h.country || ''}</td>
     </tr>
   `).join('');
+  const rtag = tr.route_tag || '常规';
+  const rcls = rtag.includes('绕') ? 'rt-detour' : (rtag.includes('中转') ? 'rt-transit' : 'rt-direct');
   return `
     <div class="trace-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <b>${nodeName} (IPv${tr.family} → ${tr.ip})</b>
-        <span class="badge b-open">${tr.route_tag || '常规'} · ${tr.elapsed_ms || 0}ms</span>
+        <span class="badge ${rcls}">${rtag} · ${tr.elapsed_ms || 0}ms</span>
       </div>
       <div class="table-wrap">
         <table class="hop-table">
