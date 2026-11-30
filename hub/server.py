@@ -846,6 +846,7 @@ class HubHandler(BaseHTTPRequestHandler):
         if path == "/api/traceroute/cached":
             region = (qs.get("region") or [""])[0]
             family = int((qs.get("family") or ["4"])[0])
+            ret_region = f"ret:{region}"
             with DB_LOCK:
                 conn = get_conn()
                 try:
@@ -863,6 +864,20 @@ class HubHandler(BaseHTTPRequestHandler):
                         """,
                         (region, family),
                     ).fetchall()
+                    ret_rows = conn.execute(
+                        """
+                        SELECT tr.*
+                        FROM traceroute_cache tr
+                        INNER JOIN (
+                            SELECT target_ip, MAX(id) AS max_id
+                            FROM traceroute_cache
+                            WHERE region_key = ? AND family = ?
+                            GROUP BY target_ip
+                        ) t ON tr.id = t.max_id
+                        ORDER BY tr.id DESC
+                        """,
+                        (ret_region, family),
+                    ).fetchall()
                 finally:
                     conn.close()
             nodes = {}
@@ -879,7 +894,41 @@ class HubHandler(BaseHTTPRequestHandler):
                         "hops": json.loads(r["hops_json"] or "[]"),
                     },
                 }
-            self._send_json(200, {"ok": True, "region": region, "family": family, "nodes": nodes})
+            # 将缓存的回程按 probe 节点的公网 IP 映射回 "回程Agent → 软路由名"
+            ip_to_probe_name = {}
+            for ag in get_online_agents(role="probe"):
+                if ag.get("public_v4"):
+                    ip_to_probe_name[ag["public_v4"]] = ag["node_name"]
+                if ag.get("public_v6"):
+                    ip_to_probe_name[ag["public_v6"]] = ag["node_name"]
+            return_nodes = {}
+            return_from = ""
+            for r in ret_rows:
+                return_from = r["node_name"]
+                pname = ip_to_probe_name.get(r["target_ip"], r["target_ip"])
+                label = f"{r['node_name']} → {pname}"
+                if label in return_nodes:
+                    continue
+                return_nodes[label] = {
+                    "ok": True,
+                    "result": {
+                        "ip": r["target_ip"],
+                        "family": r["family"],
+                        "reached": bool(r["reached"]),
+                        "elapsed_ms": r["elapsed_ms"],
+                        "route_tag": r["route_tag"],
+                        "ts": r["ts"],
+                        "hops": json.loads(r["hops_json"] or "[]"),
+                    },
+                }
+            self._send_json(200, {
+                "ok": True,
+                "region": region,
+                "family": family,
+                "nodes": nodes,
+                "return_from": return_from,
+                "return_nodes": return_nodes,
+            })
             return
 
         self._send_json(404, {"error": "not_found"})
@@ -967,26 +1016,25 @@ class HubHandler(BaseHTTPRequestHandler):
                 tr["hops"] = hops
                 tr["route_tag"] = rtag
                 body["result"] = tr
-                if not is_ret:
-                    with DB_LOCK:
-                        conn = get_conn()
-                        try:
-                            conn.execute(
-                                """
-                                INSERT INTO traceroute_cache(
-                                    ts, agent_id, node_name, region_key, family, target_ip,
-                                    reached, elapsed_ms, route_tag, hops_json
-                                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    now, agent_id, node_name, rkey, int(tr.get("family", 4)),
-                                    tr.get("ip", ""), 1 if tr.get("reached") else 0,
-                                    float(tr.get("elapsed_ms", 0)), rtag, json.dumps(hops, ensure_ascii=False),
-                                ),
-                            )
-                            conn.commit()
-                        finally:
-                            conn.close()
+                with DB_LOCK:
+                    conn = get_conn()
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO traceroute_cache(
+                                ts, agent_id, node_name, region_key, family, target_ip,
+                                reached, elapsed_ms, route_tag, hops_json
+                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                now, agent_id, node_name, rkey, int(tr.get("family", 4)),
+                                tr.get("ip", ""), 1 if tr.get("reached") else 0,
+                                float(tr.get("elapsed_ms", 0)), rtag, json.dumps(hops, ensure_ascii=False),
+                            ),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
 
             elif ttype == "custom_probe" and body.get("ok"):
                 if body.get("trace_v4"):
@@ -1076,7 +1124,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     ret_agent["task_queue"].put({
                         "task_id": tid_r,
                         "type": "traceroute",
-                        "region": f"ret:{display_name or region}",
+                        "region": f"ret:{region}",
                         "ip": home_ip,
                         "family": family,
                         "port": 443,

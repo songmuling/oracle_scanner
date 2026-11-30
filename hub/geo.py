@@ -171,9 +171,12 @@ def classify_return_route(region_key: str, countries: set[str], asns: set[int], 
 
     rtts = [float(h["rtt_ms"]) for h in hops if h.get("ip") != "*" and h.get("rtt_ms") is not None]
     final_rtt = rtts[-1] if rtts else 0.0
-    # 回程从亚洲小鸡出发：若去向中国却经过欧洲，或延迟 >= 165ms 判绕路
-    # 注意如果源小鸡本身是美国(如 Google-US)，延迟正常在 140~220ms
-    src_is_us = "us" in region_key.lower() or "美国" in region_key
+    src_country = ""
+    for h in hops:
+        if h.get("ip") != "*" and h.get("country") and h["country"] != "LAN":
+            src_country = h["country"]
+            break
+    src_is_us = (src_country in US_COUNTRIES) or ("us" in region_key.lower()) or ("美国" in region_key)
     if src_is_us:
         state = "绕路" if (countries & EU_COUNTRIES) or final_rtt >= 270 else "直连"
     else:
