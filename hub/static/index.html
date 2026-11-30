@@ -95,10 +95,10 @@
     input:focus { border-color: var(--accent); }
 
     .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow-x: clip;
       margin-bottom: 16px;
     }
-    .table-wrap { overflow: auto; max-height: 72vh; }
+    .table-wrap { overflow-x: clip; }
     table { width: 100%; border-collapse: separate; border-spacing: 0; min-width: 820px; }
     th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
     th { background: var(--card2); color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; position: sticky; top: 0; z-index: 10; }
