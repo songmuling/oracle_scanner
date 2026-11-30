@@ -477,7 +477,7 @@ def run_backfill_worker(only_signup: bool = False) -> None:
                 # 优先跑 APAC / CUSTOM / NA，再跑其他大区
                 reg_rows = conn.execute(q).fetchall()
                 existing = set()
-                for tr in conn.execute("SELECT DISTINCT region_key, node_name, family FROM traceroute_cache WHERE route_tag != ''").fetchall():
+                for tr in conn.execute("SELECT DISTINCT region_key, node_name, family FROM traceroute_cache").fetchall():
                     existing.add((tr["region_key"], tr["node_name"], int(tr["family"])))
             finally:
                 conn.close()
