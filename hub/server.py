@@ -383,14 +383,25 @@ def run_signup_check() -> dict:
     return res
 
 
-def get_online_agents() -> list[dict]:
+def get_online_agents(role: str = "probe") -> list[dict]:
     now = time.time()
     out = []
     with AGENTS_LOCK:
         for ag in AGENTS.values():
-            if now - ag["last_seen"] <= 45:
+            if now - ag["last_seen"] <= 45 and ag.get("role", "probe") == role:
                 out.append(ag)
     return out
+
+
+def get_return_agent_for_region(region_key: str, display_name: str = "") -> dict | None:
+    targets = {region_key.strip().lower()}
+    if display_name:
+        targets.add(display_name.strip().lower())
+    for ag in get_online_agents(role="return"):
+        b = (ag.get("bind_region") or "").strip().lower()
+        if b and b in targets:
+            return ag
+    return None
 
 
 def _region_target_ips(r) -> tuple[str, str]:
@@ -655,6 +666,12 @@ class HubHandler(BaseHTTPRequestHandler):
                     self._send_json(404, {"ok": False, "error": "not_registered"})
                     return
                 ag["last_seen"] = time.time()
+                p4 = (qs.get("public_v4") or [""])[0].strip()
+                p6 = (qs.get("public_v6") or [""])[0].strip()
+                if p4:
+                    ag["public_v4"] = p4
+                if p6:
+                    ag["public_v6"] = p6
                 tq = ag["task_queue"]
             try:
                 task = tq.get(timeout=25.0)
@@ -696,10 +713,13 @@ class HubHandler(BaseHTTPRequestHandler):
                             "os": a["os"],
                             "use_mark": a["use_mark"],
                             "remote_ip": a["remote_ip"],
+                            "public_v4": a.get("public_v4", ""),
+                            "public_v6": a.get("public_v6", ""),
                             "last_seen": int(a["last_seen"]),
                             "online": (now - a["last_seen"]) <= 45,
                         }
                         for a in AGENTS.values()
+                        if a.get("role", "probe") == "probe"
                     ],
                     key=lambda x: x["node_name"],
                 )
@@ -882,6 +902,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 AGENTS[agent_id] = {
                     "agent_id": agent_id,
                     "node_name": node_name,
+                    "role": str(body.get("role") or "probe").strip().lower(),
+                    "bind_region": str(body.get("bind_region") or "").strip(),
+                    "public_v4": str(body.get("public_v4") or "").strip(),
+                    "public_v6": str(body.get("public_v6") or "").strip(),
                     "version": body.get("version", ""),
                     "arch": body.get("arch", ""),
                     "os": body.get("os", ""),
@@ -890,7 +914,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "last_seen": time.time(),
                     "task_queue": tq,
                 }
-            print(f"[+] Agent registered: {node_name} ({agent_id}) from {self.client_address[0]}", flush=True)
+            print(f"[+] Agent registered: {node_name} (role={AGENTS[agent_id]['role']}, {agent_id}) from {self.client_address[0]}", flush=True)
             self._send_json(200, {"ok": True})
             return
 
@@ -938,29 +962,31 @@ class HubHandler(BaseHTTPRequestHandler):
             elif ttype == "traceroute" and body.get("ok"):
                 tr = body.get("result", {})
                 rkey = body.get("region", "")
-                hops, rtag = GEO_RESOLVER.enrich_hops(tr.get("hops", []), rkey)
+                is_ret = bool(rkey.startswith("ret:"))
+                hops, rtag = GEO_RESOLVER.enrich_hops(tr.get("hops", []), rkey, is_return=is_ret)
                 tr["hops"] = hops
                 tr["route_tag"] = rtag
                 body["result"] = tr
-                with DB_LOCK:
-                    conn = get_conn()
-                    try:
-                        conn.execute(
-                            """
-                            INSERT INTO traceroute_cache(
-                                ts, agent_id, node_name, region_key, family, target_ip,
-                                reached, elapsed_ms, route_tag, hops_json
-                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                now, agent_id, node_name, rkey, int(tr.get("family", 4)),
-                                tr.get("ip", ""), 1 if tr.get("reached") else 0,
-                                float(tr.get("elapsed_ms", 0)), rtag, json.dumps(hops, ensure_ascii=False),
-                            ),
-                        )
-                        conn.commit()
-                    finally:
-                        conn.close()
+                if not is_ret:
+                    with DB_LOCK:
+                        conn = get_conn()
+                        try:
+                            conn.execute(
+                                """
+                                INSERT INTO traceroute_cache(
+                                    ts, agent_id, node_name, region_key, family, target_ip,
+                                    reached, elapsed_ms, route_tag, hops_json
+                                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    now, agent_id, node_name, rkey, int(tr.get("family", 4)),
+                                    tr.get("ip", ""), 1 if tr.get("reached") else 0,
+                                    float(tr.get("elapsed_ms", 0)), rtag, json.dumps(hops, ensure_ascii=False),
+                                ),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
 
             elif ttype == "custom_probe" and body.get("ok"):
                 if body.get("trace_v4"):
@@ -1001,6 +1027,7 @@ class HubHandler(BaseHTTPRequestHandler):
             family = int(body.get("family", 4))
             custom_ip = str(body.get("ip", "")).strip()
 
+            display_name = ""
             if not custom_ip and region:
                 with DB_LOCK:
                     conn = get_conn()
@@ -1009,6 +1036,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     finally:
                         conn.close()
                 if r:
+                    display_name = r["display_name"]
                     ip4, ip6 = _region_target_ips(r)
                     custom_ip = ip6 if family == 6 else ip4
 
@@ -1016,12 +1044,12 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": f"该区域暂无可用 IPv{family} 地址"})
                 return
 
-            online = get_online_agents()
+            online = get_online_agents(role="probe")
             if not online:
                 self._send_json(400, {"ok": False, "error": "当前无在线探针"})
                 return
 
-            # 并发向所有在线探针发起实时 Traceroute 并等待结果
+            # 并发向所有在线探针发起去程 Traceroute，若绑定了回程 Agent 则同时发起回程 Traceroute
             tasks = []
             for ag in online:
                 tid = f"tr_{secrets.token_hex(6)}"
@@ -1035,23 +1063,55 @@ class HubHandler(BaseHTTPRequestHandler):
                     "max_ttl": 24,
                     "timeout": 2.2,
                 })
-                tasks.append((ag["node_name"], tid))
+                tasks.append(("out", ag["node_name"], tid))
+
+            ret_agent = get_return_agent_for_region(region, display_name) if region else None
+            return_from = ret_agent["node_name"] if ret_agent else ""
+            if ret_agent:
+                for ag in online:
+                    home_ip = ag.get("public_v6") if family == 6 else ag.get("public_v4")
+                    if not home_ip:
+                        continue
+                    tid_r = f"ret_{secrets.token_hex(6)}"
+                    ret_agent["task_queue"].put({
+                        "task_id": tid_r,
+                        "type": "traceroute",
+                        "region": f"ret:{display_name or region}",
+                        "ip": home_ip,
+                        "family": family,
+                        "port": 443,
+                        "max_ttl": 24,
+                        "timeout": 2.2,
+                    })
+                    tasks.append(("ret", f"{return_from} → {ag['node_name']}", tid_r))
 
             results = {}
+            return_results = {}
             threads = []
 
-            def _wait(nname: str, tid: str):
+            def _wait(kind: str, nname: str, tid: str):
                 res = wait_for_task(tid, timeout=10.0)
-                results[nname] = res or {"ok": False, "error": "timeout"}
+                if kind == "ret":
+                    return_results[nname] = res or {"ok": False, "error": "timeout"}
+                else:
+                    results[nname] = res or {"ok": False, "error": "timeout"}
 
-            for nname, tid in tasks:
-                t = threading.Thread(target=_wait, args=(nname, tid))
+            for kind, nname, tid in tasks:
+                t = threading.Thread(target=_wait, args=(kind, nname, tid))
                 t.start()
                 threads.append(t)
             for t in threads:
                 t.join()
 
-            self._send_json(200, {"ok": True, "region": region, "family": family, "ip": custom_ip, "nodes": results})
+            self._send_json(200, {
+                "ok": True,
+                "region": region,
+                "family": family,
+                "ip": custom_ip,
+                "nodes": results,
+                "return_from": return_from,
+                "return_nodes": return_results,
+            })
             return
 
         if path == "/api/traceroute/backfill":

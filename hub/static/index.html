@@ -636,8 +636,15 @@ async function runTraceroute(region, family) {
     return;
   }
   const nodes = data.nodes || {};
-  document.getElementById('traceBody').innerHTML =
-    `<div class="custom-grid">${Object.keys(nodes).sort().map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
+  const retNodes = data.return_nodes || {};
+  const retKeys = Object.keys(retNodes).sort();
+  let html = `<div style="font-weight:700;font-size:13px;color:var(--muted);margin-bottom:6px;">📤 去程路由（软路由 → 目标）</div>`;
+  html += `<div class="custom-grid">${Object.keys(nodes).sort().map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
+  if (retKeys.length) {
+    html += `<div style="font-weight:700;font-size:13px;color:#fbbf24;margin:16px 0 6px;">🔄 回程路由（${data.return_from} → 家宽公网 IP）</div>`;
+    html += `<div class="custom-grid">${retKeys.map(n => renderTraceCard(n, retNodes[n])).join('')}</div>`;
+  }
+  document.getElementById('traceBody').innerHTML = html;
   fetchOverview();
 }
 

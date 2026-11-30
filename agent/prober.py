@@ -40,6 +40,47 @@ def set_linger_rst(sock: socket.socket) -> None:
         pass
 
 
+def get_public_ip(family: int = 4, use_mark: bool = True, timeout: float = 3.0) -> str:
+    """
+    通过带 SO_MARK=0xff 的直连 Socket 获取本机真实公网出口 IPv4 / IPv6
+    """
+    hosts = ["4.ident.me", "api4.ipify.org"] if family == 4 else ["6.ident.me", "api6.ipify.org"]
+    qtype = 28 if family == 6 else 1
+    af = socket.AF_INET6 if family == 6 else socket.AF_INET
+
+    for host in hosts:
+        ips = resolve_dns_direct(host, qtype=qtype, timeout=2.0, use_mark=use_mark)
+        if not ips:
+            continue
+        sock = socket.socket(af, socket.SOCK_STREAM)
+        apply_so_mark(sock, use_mark)
+        sock.settimeout(timeout)
+        try:
+            addr = (ips[0], 80, 0, 0) if family == 6 else (ips[0], 80)
+            sock.connect(addr)
+            req = f"GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: OracleScanner/1.0\r\n\r\n".encode("ascii")
+            sock.sendall(req)
+            chunks = []
+            while True:
+                data = sock.recv(512)
+                if not data:
+                    break
+                chunks.append(data)
+            raw = b"".join(chunks).decode("utf-8", errors="replace")
+            body = raw.split("\r\n\r\n", 1)[-1].strip()
+            addr_obj = ipaddress.ip_address(body)
+            if addr_obj.version == family:
+                return str(addr_obj)
+        except Exception:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return ""
+
+
 def resolve_dns_direct(domain: str, qtype: int = 1, dns_server: str = "223.5.5.5",
                        timeout: float = 2.0, use_mark: bool = True) -> list[str]:
     """

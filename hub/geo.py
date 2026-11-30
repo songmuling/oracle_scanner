@@ -130,7 +130,7 @@ class GeoResolver:
             "is_private": False,
         }
 
-    def enrich_hops(self, hops: list[dict], region_key: str = "") -> tuple[list[dict], str]:
+    def enrich_hops(self, hops: list[dict], region_key: str = "", is_return: bool = False) -> tuple[list[dict], str]:
         enriched = []
         countries = set()
         asns = set()
@@ -150,8 +150,36 @@ class GeoResolver:
                 "country_name": info["country_name"],
             })
 
-        tag = classify_route(region_key, countries, asns, enriched)
+        tag = classify_return_route(region_key, countries, asns, enriched) if is_return else classify_route(region_key, countries, asns, enriched)
         return enriched, tag
+
+
+def classify_return_route(region_key: str, countries: set[str], asns: set[int], hops: list[dict]) -> str:
+    if not hops:
+        return ""
+    backbone = ""
+    if 4809 in asns or 23764 in asns:
+        backbone = "CN2"
+    elif 9929 in asns or 10099 in asns:
+        backbone = "9929"
+    elif 58453 in asns or 9808 in asns:
+        backbone = "CMI"
+    elif 4134 in asns:
+        backbone = "163"
+    elif 4837 in asns or 17816 in asns:
+        backbone = "169"
+
+    rtts = [float(h["rtt_ms"]) for h in hops if h.get("ip") != "*" and h.get("rtt_ms") is not None]
+    final_rtt = rtts[-1] if rtts else 0.0
+    # 回程从亚洲小鸡出发：若去向中国却经过欧洲，或延迟 >= 165ms 判绕路
+    # 注意如果源小鸡本身是美国(如 Google-US)，延迟正常在 140~220ms
+    src_is_us = "us" in region_key.lower() or "美国" in region_key
+    if src_is_us:
+        state = "绕路" if (countries & EU_COUNTRIES) or final_rtt >= 270 else "直连"
+    else:
+        state = "绕路" if (countries & (US_EU_COUNTRIES if final_rtt >= 115 else set())) or final_rtt >= 150 else "直连"
+
+    return f"{backbone} · {state}" if backbone else state
 
 
 def classify_route(region_key: str, countries: set[str], asns: set[int], hops: list[dict]) -> str:

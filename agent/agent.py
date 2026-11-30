@@ -226,15 +226,37 @@ def main() -> None:
     parser.add_argument("--hub", default=os.environ.get("HUB_URL", "http://127.0.0.1:8089"), help="Hub URL")
     parser.add_argument("--token", default=os.environ.get("HUB_TOKEN", ""), help="Hub Auth Token")
     parser.add_argument("--name", default=os.environ.get("NODE_ID", platform.node() or "Probe-Node"), help="Node display name")
+    parser.add_argument("--role", default=os.environ.get("AGENT_ROLE", "probe"), help="Agent role: probe or return")
+    parser.add_argument("--bind", default=os.environ.get("BIND_REGION", ""), help="Bound region_key or display_name for return agent")
     parser.add_argument("--no-mark", action="store_true", help="Disable SO_MARK=0xff")
     args = parser.parse_args()
 
     hub_url = args.hub.rstrip("/")
     token = args.token.strip()
     node_name = args.name.strip()
+    role = args.role.strip().lower()
+    if role not in ("probe", "return"):
+        role = "probe"
+    bind_region = args.bind.strip()
     env_mark = os.environ.get("USE_MARK", "1").strip().lower()
     use_mark = (not args.no_mark) and (env_mark not in ("0", "false", "no"))
     agent_id = get_or_create_agent_uuid()
+
+    public_ips = {"v4": "", "v6": "", "ts": 0.0}
+
+    def refresh_public_ips() -> None:
+        if role != "probe":
+            return
+        now_t = time.time()
+        if now_t - public_ips["ts"] < 900 and (public_ips["v4"] or public_ips["v6"]):
+            return
+        v4 = prober.get_public_ip(4, use_mark=use_mark)
+        v6 = prober.get_public_ip(6, use_mark=use_mark)
+        if v4:
+            public_ips["v4"] = v4
+        if v6:
+            public_ips["v6"] = v6
+        public_ips["ts"] = now_t
 
     def _sig_handler(_signum, _frame):
         STOP_EVENT.set()
@@ -243,15 +265,23 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _sig_handler)
 
     print(f"[*] Oracle Scanner Agent v{AGENT_VERSION} starting...", flush=True)
-    print(f"[*] Node: {node_name} ({agent_id}) | Hub: {hub_url} | SO_MARK=0xff: {use_mark}", flush=True)
+    print(f"[*] Node: {node_name} ({agent_id}) | Role: {role} | Hub: {hub_url} | SO_MARK=0xff: {use_mark}", flush=True)
+    if role == "probe":
+        refresh_public_ips()
+        print(f"[*] Public IPs: v4={public_ips['v4'] or '-'} | v6={public_ips['v6'] or '-'}", flush=True)
 
     registered = False
     while not STOP_EVENT.is_set():
+        refresh_public_ips()
         if not registered:
             try:
                 res = http_json(f"{hub_url}/api/agent/register", token, {
                     "agent_id": agent_id,
                     "node_name": node_name,
+                    "role": role,
+                    "bind_region": bind_region,
+                    "public_v4": public_ips["v4"],
+                    "public_v6": public_ips["v6"],
                     "version": AGENT_VERSION,
                     "arch": platform.machine(),
                     "os": platform.system(),
@@ -270,7 +300,12 @@ def main() -> None:
                 continue
 
         try:
-            q = urllib.parse.urlencode({"agent_id": agent_id, "node_name": node_name})
+            q = urllib.parse.urlencode({
+                "agent_id": agent_id,
+                "node_name": node_name,
+                "public_v4": public_ips["v4"],
+                "public_v6": public_ips["v6"],
+            })
             poll_res = http_json(f"{hub_url}/api/agent/poll?{q}", token, payload=None, timeout=32.0)
             task = poll_res.get("task")
             if task:
