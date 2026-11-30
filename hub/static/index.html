@@ -28,6 +28,7 @@
       font-size: 14px;
       line-height: 1.5;
     }
+    body.modal-open { overflow: hidden; }
     .container { max-width: 1440px; margin: 0 auto; padding: 16px 20px 40px; }
     .header {
       display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
@@ -122,7 +123,7 @@
       display: flex; justify-content: space-between; align-items: center; padding: 14px 18px;
       background: var(--card2); border-bottom: 1px solid var(--border); font-weight: 700; flex-shrink: 0;
     }
-    .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; min-height: 0; }
+    .modal-body { padding: 16px 18px; overflow-y: auto; flex: 1; min-height: 0; overscroll-behavior: contain; }
     .trace-card { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: visible; }
     .hop-table { width: 100%; min-width: 0; border-collapse: collapse; font-size: 12px; margin-top: 8px; table-layout: fixed; }
     .hop-table th, .hop-table td { padding: 6px 6px; border-bottom: 1px solid var(--border); white-space: normal; word-break: break-word; }
@@ -479,7 +480,7 @@ async function triggerSignupCheck() {
 
 async function openHistory(region, title) {
   document.getElementById('chartTitle').textContent = `${title} (${region}) - 24 小时趋势`;
-  document.getElementById('chartModal').classList.add('show');
+  openModal('chartModal');
   const res = await fetch(`/api/history?region=${encodeURIComponent(region)}&hours=24`);
   const data = await res.json();
 
@@ -538,7 +539,7 @@ function renderTraceCard(nodeName, resObj) {
 async function runTraceroute(region, family) {
   document.getElementById('traceTitle').textContent = `实时 Traceroute: ${region} (IPv${family})`;
   document.getElementById('traceBody').innerHTML = '<div>⏳ 正在所有在线探针并发追踪路由（约 2~3 秒）...</div>';
-  document.getElementById('traceModal').classList.add('show');
+  openModal('traceModal');
 
   const res = await fetch('/api/traceroute', {
     method: 'POST',
@@ -614,7 +615,7 @@ function openEdit(rkey) {
   document.getElementById('editV6').value = r.custom_v6 || '';
   document.getElementById('editTags').value = r.tags || '';
   document.getElementById('editEnabled').checked = !!r.enabled;
-  document.getElementById('editModal').classList.add('show');
+  openModal('editModal');
 }
 
 async function saveRegionEdit() {
@@ -656,7 +657,7 @@ docker compose up -d</pre>
     <p><b>方式二：软路由 Python3 直接运行（零依赖）</b></p>
     <pre>python3 agent/agent.py --hub ${hubUrl} --token ${token} --name BL-电信</pre>
   `;
-  document.getElementById('agentModal').classList.add('show');
+  openModal('agentModal');
 }
 
 function copyV4ToV6(srcId, dstId) {
@@ -668,7 +669,7 @@ function openAddCustomModal() {
   document.getElementById('customAddV4').value = '';
   document.getElementById('customAddV6').value = '';
   document.getElementById('customAddTags').value = '';
-  document.getElementById('addCustomModal').classList.add('show');
+  openModal('addCustomModal');
 }
 
 async function saveCustomServer() {
@@ -700,9 +701,23 @@ async function deleteCustomServer(regionKey, name) {
   fetchOverview();
 }
 
+function openModal(id) {
+  document.getElementById(id).classList.add('show');
+  document.body.classList.add('modal-open');
+}
+
 function closeModal(id) {
   document.getElementById(id).classList.remove('show');
+  if (!document.querySelector('.modal-mask.show')) {
+    document.body.classList.remove('modal-open');
+  }
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    document.querySelectorAll('.modal-mask.show').forEach(el => closeModal(el.id));
+  }
+});
 
 fetchOverview();
 setInterval(fetchOverview, 30000);
