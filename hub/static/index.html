@@ -147,6 +147,7 @@
     <div class="agents-bar" id="agentsBar"></div>
     <div class="actions">
       <button class="primary" id="btnProbeNow" onclick="triggerProbeNow()">⚡ 立即全量测速</button>
+      <button id="btnBackfill" onclick="triggerBackfill()">🧭 补全路由标签</button>
       <button id="btnSignup" onclick="triggerSignupCheck()">🔍 刷新可注册区</button>
       <button onclick="openAgentModal()">🤖 接入 Agent</button>
     </div>
@@ -433,6 +434,23 @@ async function triggerProbeNow() {
     else setTimeout(fetchOverview, 6000);
   } finally {
     setTimeout(() => { btn.disabled = false; btn.textContent = '⚡ 立即全量测速'; }, 3000);
+  }
+}
+
+async function triggerBackfill() {
+  const btn = document.getElementById('btnBackfill');
+  btn.disabled = true; btn.textContent = '⏳ 补全中...';
+  try {
+    const onlySignup = document.getElementById('onlySignup').checked;
+    const res = await fetch('/api/traceroute/backfill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ only_signup: onlySignup })
+    });
+    const data = await res.json();
+    alert(data.message || '已开始后台补全，每 15 秒自动刷新显示');
+  } finally {
+    setTimeout(() => { btn.disabled = false; btn.textContent = '🧭 补全路由标签'; }, 5000);
   }
 }
 

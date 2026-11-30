@@ -41,6 +41,8 @@ COOLDOWN_LOCK = threading.Lock()
 AGENTS: dict[str, dict] = {}
 PENDING_WAITS: dict[str, dict] = {}
 LAST_ACTION_TS: dict[str, float] = {}
+BACKFILL_RUNNING = False
+BACKFILL_LOCK = threading.Lock()
 
 PROBE_INTERVAL_SEC = int(os.environ.get("PROBE_INTERVAL_SEC", "900"))       # 15 min
 SIGNUP_INTERVAL_SEC = int(os.environ.get("SIGNUP_INTERVAL_SEC", "10800"))   # 3 hours
@@ -396,6 +398,65 @@ def wait_for_task(task_id: str, timeout: float = 12.0) -> dict | None:
     with WAIT_LOCK:
         PENDING_WAITS.pop(task_id, None)
     return holder["result"]
+
+
+def run_backfill_worker(only_signup: bool = False) -> None:
+    global BACKFILL_RUNNING
+    try:
+        online = get_online_agents()
+        if not online:
+            return
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                q = "SELECT region_key, area, is_signup_available, resolved_v4, resolved_v6, custom_v4, custom_v6 FROM regions WHERE enabled=1"
+                if only_signup:
+                    q += " AND (is_signup_available=1 OR area='CUSTOM')"
+                # 优先跑 APAC / CUSTOM / NA，再跑其他大区
+                reg_rows = conn.execute(q).fetchall()
+                existing = set()
+                for tr in conn.execute("SELECT DISTINCT region_key, node_name, family FROM traceroute_cache WHERE route_tag != ''").fetchall():
+                    existing.add((tr["region_key"], tr["node_name"], int(tr["family"])))
+            finally:
+                conn.close()
+
+        area_rank = {"CUSTOM": 0, "APAC": 1, "NA": 2, "EU": 3, "MEA": 4, "SA": 5}
+        sorted_regs = sorted(reg_rows, key=lambda r: (area_rank.get(r["area"], 9), r["region_key"]))
+
+        for r in sorted_regs:
+            rk = r["region_key"]
+            for fam, ip in [
+                (4, (r["custom_v4"] or r["resolved_v4"] or "").strip()),
+                (6, (r["custom_v6"] or r["resolved_v6"] or "").strip()),
+            ]:
+                if not ip:
+                    continue
+                online_now = get_online_agents()
+                missing_agents = [ag for ag in online_now if (rk, ag["node_name"], fam) not in existing]
+                if not missing_agents:
+                    continue
+                waits = []
+                for ag in missing_agents:
+                    tid = f"bf_{secrets.token_hex(6)}"
+                    ag["task_queue"].put({
+                        "task_id": tid,
+                        "type": "traceroute",
+                        "region": rk,
+                        "ip": ip,
+                        "family": fam,
+                        "port": 443,
+                        "max_ttl": 24,
+                        "timeout": 2.2,
+                    })
+                    waits.append((ag["node_name"], tid))
+                for nname, tid in waits:
+                    wait_for_task(tid, timeout=8.0)
+                    existing.add((rk, nname, fam))
+                # 温柔间隔，避免触发软路由 cnt_icmpflood
+                time.sleep(1.5)
+    finally:
+        with BACKFILL_LOCK:
+            BACKFILL_RUNNING = False
 
 
 def scheduler_loop() -> None:
@@ -836,6 +897,19 @@ class HubHandler(BaseHTTPRequestHandler):
                 t.join()
 
             self._send_json(200, {"ok": True, "region": region, "family": family, "ip": custom_ip, "nodes": results})
+            return
+
+        if path == "/api/traceroute/backfill":
+            global BACKFILL_RUNNING
+            only_signup = bool(body.get("only_signup", False))
+            with BACKFILL_LOCK:
+                if BACKFILL_RUNNING:
+                    self._send_json(200, {"ok": True, "already_running": True, "message": "路由标签后台补全已在运行中"})
+                    return
+                BACKFILL_RUNNING = True
+            t = threading.Thread(target=run_backfill_worker, args=(only_signup,), daemon=True)
+            t.start()
+            self._send_json(200, {"ok": True, "started": True, "message": "已启动后台温和补全（每2秒1组，不触发ICMP限流），请稍候刷新查看"})
             return
 
         if path == "/api/custom_probe":
