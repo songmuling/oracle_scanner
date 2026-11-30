@@ -608,7 +608,7 @@ function renderTraceCard(nodeName, resObj) {
     <div class="trace-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <b>${nodeName} (IPv${tr.family} → ${tr.ip})</b>
-        <span class="badge ${rcls}">${rtag} · ${tr.elapsed_ms || 0}ms</span>
+        <span class="badge ${rcls}" title="本次 Traceroute 探测总耗时 ${tr.elapsed_ms || 0}ms">${rtag} · 耗时 ${((tr.elapsed_ms || 0) / 1000).toFixed(1)}s</span>
       </div>
       <div class="table-wrap">
         <table class="hop-table">
