@@ -1093,7 +1093,7 @@ class HubHandler(BaseHTTPRequestHandler):
                         in6 = str(body.get("custom_v6", "")).strip()
                         v4 = oracle_monitor.resolve_single_family(in4, 4) if in4 else ""
                         v6 = oracle_monitor.resolve_single_family(in6, 6) if in6 else ""
-                        ep_disp = " / ".join(x for x in (in4, in6) if x)
+                        ep_disp = in4 if (in4 and in4 == in6) else " / ".join(x for x in (in4, in6) if x)
                         conn.execute(
                             """
                             UPDATE regions

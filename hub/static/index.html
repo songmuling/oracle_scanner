@@ -479,7 +479,7 @@ function renderTable() {
       <tr>
         <td>
           <div style="font-weight:600;">${r.display_name}</div>
-          <div style="font-size:12px;color:var(--muted);">${r.area === 'CUSTOM' ? r.endpoint_host : r.region_key} · ${r.area}</div>
+          <div style="font-size:12px;color:var(--muted);">${r.area === 'CUSTOM' ? (r.custom_v4 && r.custom_v4 === r.custom_v6 ? r.custom_v4 : r.endpoint_host) : (r.region_key + ' · ' + r.area)}</div>
         </td>
         <td>${signupBadge}${tagBadges}</td>
         ${cols}
