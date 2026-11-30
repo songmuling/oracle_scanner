@@ -98,10 +98,10 @@
       background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
       margin-bottom: 16px;
     }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; min-width: 820px; }
+    .table-wrap { overflow: auto; max-height: 72vh; }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; min-width: 820px; }
     th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
-    th { background: var(--card2); color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+    th { background: var(--card2); color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; position: sticky; top: 0; z-index: 10; }
     tr:hover td { background: rgba(255,255,255,.02); }
     .badge {
       display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
@@ -178,7 +178,6 @@
   </div>
 
   <div class="alerts" id="alertsBox"></div>
-  <div class="card" id="recommendBar" style="padding:10px 14px;display:none;margin-bottom:12px;"></div>
 
   <div class="toolbar">
     <div class="tabs" id="areaTabs">
@@ -189,6 +188,7 @@
       <div class="tab" data-area="MEA" onclick="setArea('MEA')">中东/非洲</div>
       <div class="tab" data-area="SA" onclick="setArea('SA')">南美 (SA)</div>
       <div class="tab" data-area="CUSTOM" onclick="setArea('CUSTOM')">⭐ 自定义</div>
+      <div class="tab" data-area="RECOMMEND" onclick="setArea('RECOMMEND')">🎯 优选</div>
     </div>
     <div class="filters">
       <select id="sortMode" onchange="renderTable()">
@@ -354,35 +354,6 @@ function getRegionScore(regionKey) {
   return scores.reduce((a, b) => a + b, 0) / scores.length;
 }
 
-function renderRecommendations() {
-  const bar = document.getElementById('recommendBar');
-  const candidates = (STATE.regions || [])
-    .filter(r => r.is_signup_available && r.area !== 'CUSTOM')
-    .map(r => ({ r, score: getRegionScore(r.region_key) }))
-    .filter(x => x.score < 999999)
-    .sort((a, b) => a.score - b.score)
-    .slice(0, 5);
-  if (!candidates.length) {
-    bar.style.display = 'none';
-    return;
-  }
-  bar.style.display = 'block';
-  const chips = candidates.map((x, idx) => {
-    const m = STATE.matrix[x.r.region_key] || {};
-    const parts = (STATE.agents || []).map(a => {
-      const nd = m[a.node_name] || {};
-      const best = [nd['4'], nd['6']].filter(d => d && d.median_ms != null).sort((u, v) => u.median_ms - v.median_ms)[0];
-      return best ? `${a.node_name.split('-')[0]} ${Math.round(best.median_ms)}ms` : '';
-    }).filter(Boolean).join(' / ');
-    return `<button class="sm" style="border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.1);" onclick="openHistory('${x.r.region_key}', '${x.r.display_name}')">
-      <b>#${idx + 1} ${x.r.display_name}</b> <span style="color:var(--muted)">(${parts})</span>
-    </button>`;
-  }).join(' ');
-  bar.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-    <span style="font-weight:700;font-size:13px;color:#34d399;">🎯 当前可注册优选 Top 5：</span>${chips}
-  </div>`;
-}
-
 function renderCell(data, regionKey, family) {
   if (!data) return '<span class="c-na">-</span>';
   const cls = rttClass(data.median_ms, data.loss_pct);
@@ -397,7 +368,6 @@ async function fetchOverview() {
   STATE = await res.json();
   renderHeader();
   renderAlerts();
-  renderRecommendations();
   renderTable();
 }
 
@@ -465,8 +435,13 @@ function renderTable() {
   const kw = document.getElementById('searchInput').value.trim().toLowerCase();
   const sortMode = document.getElementById('sortMode').value;
 
-  const rows = (STATE.regions || []).filter(r => {
-    if (CURRENT_AREA !== 'ALL' && r.area !== CURRENT_AREA) return false;
+  let rows = (STATE.regions || []).filter(r => {
+    if (CURRENT_AREA === 'RECOMMEND') {
+      if (!r.is_signup_available || r.area === 'CUSTOM') return false;
+      if (getRegionScore(r.region_key) >= 999999) return false;
+    } else if (CURRENT_AREA !== 'ALL' && r.area !== CURRENT_AREA) {
+      return false;
+    }
     if (onlySignup && !r.is_signup_available) return false;
     if (kw) {
       const hay = `${r.region_key} ${r.display_name} ${r.tags || ''}`.toLowerCase();
@@ -475,7 +450,10 @@ function renderTable() {
     return true;
   });
 
-  if (sortMode === 'latency') {
+  if (CURRENT_AREA === 'RECOMMEND') {
+    rows.sort((a, b) => getRegionScore(a.region_key) - getRegionScore(b.region_key));
+    rows = rows.slice(0, 10);
+  } else if (sortMode === 'latency') {
     rows.sort((a, b) => getRegionScore(a.region_key) - getRegionScore(b.region_key));
   }
 
