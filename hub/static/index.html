@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Oracle Cloud 双线双栈质量监控站</title>
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --card: #121a2f;
+      --card2: #18223d;
+      --border: #263354;
+      --text: #e6ecf8;
+      --muted: #8ea0c2;
+      --accent: #3b82f6;
+      --green: #10b981;
+      --yellow: #f59e0b;
+      --red: #ef4444;
+      --purple: #8b5cf6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .container { max-width: 1440px; margin: 0 auto; padding: 16px 20px 40px; }
+    .header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; margin-bottom: 14px;
+    }
+    .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .agents-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; background: var(--card2); border: 1px solid var(--border); font-size: 12px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      cursor: pointer; border: 1px solid var(--border); background: var(--card2); color: var(--text);
+      padding: 7px 13px; border-radius: 8px; font-size: 13px; font-weight: 500; transition: .15s;
+    }
+    button:hover { border-color: var(--accent); background: #1e2c4f; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: #2563eb; }
+    button.sm { padding: 4px 8px; font-size: 12px; border-radius: 6px; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+
+    .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+    .alert {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); background: #172544;
+    }
+    .alert.highlight { border-color: var(--green); background: rgba(16, 185, 129, .14); }
+    .alert.warn { border-color: var(--yellow); background: rgba(245, 158, 11, .12); }
+
+    .toolbar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tab {
+      padding: 5px 12px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+      color: var(--muted); cursor: pointer; font-size: 12px;
+    }
+    .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input, select {
+      background: var(--card); border: 1px solid var(--border); color: var(--text);
+      padding: 6px 10px; border-radius: 8px; font-size: 13px; outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 820px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    th { background: var(--card2); color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+    tr:hover td { background: rgba(255,255,255,.02); }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    }
+    .b-open { background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
+    .b-closed { background: rgba(142,160,194,.12); color: var(--muted); border: 1px solid var(--border); }
+    .b-tag { background: rgba(139,92,246,.18); color: #c4b5fd; border: 1px solid rgba(139,92,246,.35); margin-left: 4px; }
+    .rtt-box { display: flex; flex-direction: column; gap: 2px; font-variant-numeric: tabular-nums; }
+    .rtt-main { font-weight: 700; font-size: 14px; }
+    .rtt-sub { font-size: 11px; color: var(--muted); }
+    .c-good { color: var(--green); }
+    .c-mid { color: var(--yellow); }
+    .c-bad { color: var(--red); }
+    .c-na { color: var(--muted); }
+
+    .custom-box { padding: 16px 18px; }
+    .custom-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
+    .custom-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-top: 14px; }
+
+    .modal-mask {
+      position: fixed; inset: 0; background: rgba(0,0,0,.68); display: none;
+      align-items: center; justify-content: center; z-index: 1000; padding: 16px;
+    }
+    .modal-mask.show { display: flex; }
+    .modal {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      width: 100%; max-width: 1040px; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-head {
+      display: flex; justify-content: space-between; align-items: center; padding: 14px 18px;
+      background: var(--card2); border-bottom: 1px solid var(--border); font-weight: 700;
+    }
+    .modal-body { padding: 16px 18px; overflow-y: auto; }
+    .hop-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+    .hop-table th, .hop-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    pre {
+      background: #090d18; border: 1px solid var(--border); padding: 12px; border-radius: 8px;
+      overflow-x: auto; font-size: 12px; color: #cbd5e1;
+    }
+    .status-line { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div>
+      <div class="title">🌐 Oracle Cloud 双线双栈质量监控站</div>
+      <div class="status-line" id="statusLine">加载中...</div>
+    </div>
+    <div class="agents-bar" id="agentsBar"></div>
+    <div class="actions">
+      <button class="primary" id="btnProbeNow" onclick="triggerProbeNow()">⚡ 立即全量测速</button>
+      <button id="btnSignup" onclick="triggerSignupCheck()">🔍 刷新可注册区</button>
+      <button onclick="openAgentModal()">🤖 接入 Agent</button>
+    </div>
+  </div>
+
+  <div class="alerts" id="alertsBox"></div>
+
+  <div class="toolbar">
+    <div class="tabs" id="areaTabs">
+      <div class="tab active" data-area="ALL" onclick="setArea('ALL')">全部大区</div>
+      <div class="tab" data-area="APAC" onclick="setArea('APAC')">亚太 (APAC)</div>
+      <div class="tab" data-area="NA" onclick="setArea('NA')">北美 (NA)</div>
+      <div class="tab" data-area="EU" onclick="setArea('EU')">欧洲 (EU)</div>
+      <div class="tab" data-area="MEA" onclick="setArea('MEA')">中东/非洲</div>
+      <div class="tab" data-area="SA" onclick="setArea('SA')">南美 (SA)</div>
+    </div>
+    <div class="filters">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
+        <input type="checkbox" id="onlySignup" onchange="renderTable()" /> 仅看当前可注册区
+      </label>
+      <input type="text" id="searchInput" placeholder="搜索大区代码 / 中文名 / 标签..." oninput="renderTable()" style="width:230px;" />
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="table-wrap">
+      <table id="matrixTable">
+        <thead><tr id="tableHead"></tr></thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card custom-box">
+    <div style="font-weight:700;font-size:15px;">🛠️ 万能双线测试（任意 VPS IP / 域名：AWS / GCP / 搬瓦工 / DMIT）</div>
+    <div class="custom-row">
+      <input type="text" id="customTarget" placeholder="输入 IPv4 / IPv6 或域名，例如 1.1.1.1 或 sgp.example.com" style="width:360px;" />
+      <input type="number" id="customPort" value="443" style="width:90px;" />
+      <button class="primary" id="btnCustomProbe" onclick="runCustomProbe()">🚀 双线测速 + 路由追踪</button>
+    </div>
+    <div id="customResult" class="custom-grid"></div>
+  </div>
+</div>
+
+<!-- 24h 曲线弹窗 -->
+<div class="modal-mask" id="chartModal">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="chartTitle">24 小时趋势</span>
+      <button class="sm" onclick="closeModal('chartModal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body">
+      <div id="chartBox" style="width:100%;height:420px;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Traceroute 弹窗 -->
+<div class="modal-mask" id="traceModal">
+  <div class="modal">
+    <div class="modal-head">
+      <span id="traceTitle">实时双栈路由追踪</span>
+      <button class="sm" onclick="closeModal('traceModal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body" id="traceBody"></div>
+  </div>
+</div>
+
+<!-- 编辑区域弹窗 -->
+<div class="modal-mask" id="editModal">
+  <div class="modal" style="max-width:520px;">
+    <div class="modal-head">
+      <span id="editTitle">配置大区自定义探测 IP 与标签</span>
+      <button class="sm" onclick="closeModal('editModal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="editRegionKey" />
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <label>自定义 IPv4（留空则使用官方域名解析）<br/><input id="editV4" style="width:100%;margin-top:4px;" placeholder="例如 140.238.x.x" /></label>
+        <label>自定义 IPv6（留空则使用官方域名解析）<br/><input id="editV6" style="width:100%;margin-top:4px;" placeholder="例如 2603:c020:..." /></label>
+        <label>自定义标签（逗号分隔，如：常规可选, 已有节点）<br/><input id="editTags" style="width:100%;margin-top:4px;" /></label>
+        <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="editEnabled" /> 启用定时测速</label>
+        <button class="primary" onclick="saveRegionEdit()">保存设置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 接入 Agent 弹窗 -->
+<div class="modal-mask" id="agentModal">
+  <div class="modal" style="max-width:740px;">
+    <div class="modal-head">
+      <span>🤖 接入新探针节点（BL / LD / 其他 Linux）</span>
+      <button class="sm" onclick="closeModal('agentModal')">✕ 关闭</button>
+    </div>
+    <div class="modal-body" id="agentModalBody"></div>
+  </div>
+</div>
+
+<script>
+let STATE = { agents: [], regions: [], matrix: {}, alerts: [], hub_token: '', geo_status: {} };
+let CURRENT_AREA = 'ALL';
+let chartInst = null;
+
+function fmtTime(ts) {
+  if (!ts) return '未执行';
+  return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
+function rttClass(ms, loss) {
+  if (ms === null || ms === undefined || loss >= 100) return 'c-bad';
+  if (ms < 85 && loss === 0) return 'c-good';
+  if (ms < 165 && loss < 10) return 'c-mid';
+  return 'c-bad';
+}
+
+function renderCell(data) {
+  if (!data) return '<span class="c-na">-</span>';
+  const cls = rttClass(data.median_ms, data.loss_pct);
+  const rttTxt = data.median_ms !== null && data.median_ms !== undefined ? `${data.median_ms} ms` : '超时';
+  const sub = `丢包 ${data.loss_pct}%` + (data.jitter_ms !== null && data.jitter_ms !== undefined ? ` · 抖动 ${data.jitter_ms}` : '');
+  return `<div class="rtt-box"><span class="rtt-main ${cls}">${rttTxt}</span><span class="rtt-sub">${sub}</span></div>`;
+}
+
+async function fetchOverview() {
+  const res = await fetch('/api/overview');
+  STATE = await res.json();
+  renderHeader();
+  renderAlerts();
+  renderTable();
+}
+
+function renderHeader() {
+  const geo = STATE.geo_status || {};
+  const geoTxt = (geo.asn_ready && geo.country_ready) ? 'GeoLite2 已就绪' : 'GeoLite2 未就绪';
+  document.getElementById('statusLine').textContent =
+    `最近采集: ${fmtTime(STATE.last_probe_dispatch)} | 注册区检查: ${fmtTime(STATE.last_signup_check)} | ${geoTxt}`;
+
+  const bar = document.getElementById('agentsBar');
+  if (!STATE.agents.length) {
+    bar.innerHTML = '<span class="pill"><span class="dot"></span>暂无探针接入</span>';
+    return;
+  }
+  bar.innerHTML = STATE.agents.map(a => `
+    <span class="pill" title="${a.os} ${a.arch} | ${a.remote_ip} | SO_MARK=${a.use_mark}">
+      <span class="dot ${a.online ? 'on' : ''}"></span>
+      <b>${a.node_name}</b>
+      <span style="color:var(--muted)">${a.online ? '在线' : '离线'}</span>
+    </span>
+  `).join('');
+}
+
+function renderAlerts() {
+  const box = document.getElementById('alertsBox');
+  if (!STATE.alerts || !STATE.alerts.length) {
+    box.innerHTML = '';
+    return;
+  }
+  box.innerHTML = STATE.alerts.map(a => `
+    <div class="alert ${a.level}">
+      <div>
+        <b>${a.title}</b>
+        <div style="font-size:12px;color:var(--muted);">${a.detail || ''} (${fmtTime(a.ts)})</div>
+      </div>
+      <button class="sm" onclick="ackAlert(${a.id})">已知晓</button>
+    </div>
+  `).join('');
+}
+
+async function ackAlert(id) {
+  await fetch('/api/alerts/ack', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({id}) });
+  fetchOverview();
+}
+
+function setArea(area) {
+  CURRENT_AREA = area;
+  document.querySelectorAll('#areaTabs .tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.area === area);
+  });
+  renderTable();
+}
+
+function renderTable() {
+  const agents = STATE.agents || [];
+  const head = document.getElementById('tableHead');
+  let hHtml = '<th>Oracle 大区</th><th>状态 / 标签</th>';
+  agents.forEach(a => {
+    hHtml += `<th>${a.node_name} (IPv4)</th><th>${a.node_name} (IPv6)</th>`;
+  });
+  hHtml += '<th>操作</th>';
+  head.innerHTML = hHtml;
+
+  const onlySignup = document.getElementById('onlySignup').checked;
+  const kw = document.getElementById('searchInput').value.trim().toLowerCase();
+
+  const rows = (STATE.regions || []).filter(r => {
+    if (CURRENT_AREA !== 'ALL' && r.area !== CURRENT_AREA) return false;
+    if (onlySignup && !r.is_signup_available) return false;
+    if (kw) {
+      const hay = `${r.region_key} ${r.display_name} ${r.tags || ''}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+
+  const tbody = document.getElementById('tableBody');
+  tbody.innerHTML = rows.map(r => {
+    const signupBadge = r.is_signup_available
+      ? '<span class="badge b-open">可注册</span>'
+      : '<span class="badge b-closed">受限/未开放</span>';
+    const tagBadges = (r.tags || '').split(',').map(s => s.trim()).filter(Boolean)
+      .map(t => `<span class="badge b-tag">${t}</span>`).join('');
+
+    let cols = '';
+    agents.forEach(a => {
+      const m = (STATE.matrix[r.region_key] || {})[a.node_name] || {};
+      cols += `<td>${renderCell(m['4'])}</td><td>${renderCell(m['6'])}</td>`;
+    });
+
+    return `
+      <tr>
+        <td>
+          <div style="font-weight:600;">${r.display_name}</div>
+          <div style="font-size:12px;color:var(--muted);">${r.region_key} · ${r.area}</div>
+        </td>
+        <td>${signupBadge}${tagBadges}</td>
+        ${cols}
+        <td style="white-space:nowrap;">
+          <button class="sm" onclick="openHistory('${r.region_key}', '${r.display_name}')">📈 24h</button>
+          <button class="sm" onclick="runTraceroute('${r.region_key}', 4)">🛤️ v4</button>
+          <button class="sm" onclick="runTraceroute('${r.region_key}', 6)">🛤️ v6</button>
+          <button class="sm" onclick="openEdit('${r.region_key}')">⚙️</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function triggerProbeNow() {
+  const btn = document.getElementById('btnProbeNow');
+  btn.disabled = true; btn.textContent = '⏳ 测速中...';
+  try {
+    const res = await fetch('/api/probe/now', { method: 'POST', body: '{}' });
+    const data = await res.json();
+    if (!data.ok) alert(data.error || '触发失败');
+    else setTimeout(fetchOverview, 6000);
+  } finally {
+    setTimeout(() => { btn.disabled = false; btn.textContent = '⚡ 立即全量测速'; }, 3000);
+  }
+}
+
+async function triggerSignupCheck() {
+  const btn = document.getElementById('btnSignup');
+  btn.disabled = true; btn.textContent = '⏳ 检查中...';
+  try {
+    const res = await fetch('/api/oracle/check_signup', { method: 'POST', body: '{}' });
+    const data = await res.json();
+    if (!data.ok) alert(data.error || '检查失败');
+    await fetchOverview();
+  } finally {
+    btn.disabled = false; btn.textContent = '🔍 刷新可注册区';
+  }
+}
+
+async function openHistory(region, title) {
+  document.getElementById('chartTitle').textContent = `${title} (${region}) - 24 小时趋势`;
+  document.getElementById('chartModal').classList.add('show');
+  const res = await fetch(`/api/history?region=${encodeURIComponent(region)}&hours=24`);
+  const data = await res.json();
+
+  if (!chartInst) chartInst = echarts.init(document.getElementById('chartBox'));
+  const groups = {};
+  (data.series || []).forEach(p => {
+    const key = `${p.node_name} IPv${p.family}`;
+    groups[key] = groups[key] || [];
+    groups[key].push([p.ts * 1000, p.median_ms]);
+  });
+  const series = Object.keys(groups).map(name => ({
+    name, type: 'line', smooth: true, showSymbol: false, data: groups[name]
+  }));
+
+  chartInst.setOption({
+    backgroundColor: 'transparent',
+    tooltip: { trigger: 'axis' },
+    legend: { textStyle: { color: '#cbd5e1' } },
+    xAxis: { type: 'time', axisLabel: { color: '#8ea0c2' } },
+    yAxis: { type: 'value', name: '延迟 (ms)', axisLabel: { color: '#8ea0c2' }, splitLine: { lineStyle: { color: '#263354' } } },
+    series
+  }, true);
+}
+
+function renderTraceCard(nodeName, resObj) {
+  if (!resObj || !resObj.ok) {
+    return `<div class="card" style="padding:12px;"><b>${nodeName}</b><div class="c-bad">${(resObj && resObj.error) || '超时或失败'}</div></div>`;
+  }
+  const tr = resObj.result || resObj;
+  const hops = tr.hops || [];
+  const rows = hops.map(h => `
+    <tr>
+      <td>${h.ttl}</td>
+      <td>${h.ip}</td>
+      <td>${h.rtt_ms !== null && h.rtt_ms !== undefined ? h.rtt_ms + ' ms' : '*'}</td>
+      <td>${h.asn ? 'AS' + h.asn + ' ' : ''}${h.as_org || ''}</td>
+      <td>${h.country_name || h.country || ''}</td>
+    </tr>
+  `).join('');
+  return `
+    <div class="card" style="padding:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <b>${nodeName} (IPv${tr.family} → ${tr.ip})</b>
+        <span class="badge b-open">${tr.route_tag || '常规'} · ${tr.elapsed_ms || 0}ms</span>
+      </div>
+      <table class="hop-table">
+        <thead><tr><th>#</th><th>IP</th><th>RTT</th><th>ASN / 运营商</th><th>地区</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function runTraceroute(region, family) {
+  document.getElementById('traceTitle').textContent = `实时 Traceroute: ${region} (IPv${family})`;
+  document.getElementById('traceBody').innerHTML = '<div>⏳ 正在所有在线探针并发追踪路由（约 2~3 秒）...</div>';
+  document.getElementById('traceModal').classList.add('show');
+
+  const res = await fetch('/api/traceroute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ region, family })
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    document.getElementById('traceBody').innerHTML = `<div class="c-bad">${data.error}</div>`;
+    return;
+  }
+  const nodes = data.nodes || {};
+  document.getElementById('traceBody').innerHTML =
+    `<div class="custom-grid">${Object.keys(nodes).map(n => renderTraceCard(n, nodes[n])).join('')}</div>`;
+}
+
+async function runCustomProbe() {
+  const target = document.getElementById('customTarget').value.trim();
+  const port = parseInt(document.getElementById('customPort').value || '443', 10);
+  if (!target) return;
+  const btn = document.getElementById('btnCustomProbe');
+  btn.disabled = true; btn.textContent = '⏳ 探测中...';
+  document.getElementById('customResult').innerHTML = '<div>⏳ 正在双线并发测速与 Traceroute...</div>';
+  try {
+    const res = await fetch('/api/custom_probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target, port })
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      document.getElementById('customResult').innerHTML = `<div class="c-bad">${data.error}</div>`;
+      return;
+    }
+    let html = '';
+    for (const [nodeName, obj] of Object.entries(data.nodes || {})) {
+      if (!obj.ok) {
+        html += `<div class="card" style="padding:12px;"><b>${nodeName}</b>: <span class="c-bad">${obj.error}</span></div>`;
+        continue;
+      }
+      const pTxt = (obj.pings || []).map(p =>
+        `IPv${p.family} (${p.ip}): <b>${p.median_ms ?? '超时'} ms</b> (丢包 ${p.loss_pct}%)`
+      ).join(' | ');
+      html += `<div class="card" style="padding:12px;">
+        <div style="margin-bottom:8px;"><b>${nodeName}</b> — ${pTxt || '无解析记录'}</div>
+        ${obj.trace_v4 ? renderTraceCard(nodeName + ' v4', obj.trace_v4) : ''}
+        ${obj.trace_v6 ? renderTraceCard(nodeName + ' v6', obj.trace_v6) : ''}
+      </div>`;
+    }
+    document.getElementById('customResult').innerHTML = html;
+  } finally {
+    btn.disabled = false; btn.textContent = '🚀 双线测速 + 路由追踪';
+  }
+}
+
+function openEdit(rkey) {
+  const r = STATE.regions.find(x => x.region_key === rkey);
+  if (!r) return;
+  document.getElementById('editRegionKey').value = r.region_key;
+  document.getElementById('editTitle').textContent = `编辑大区: ${r.display_name} (${r.region_key})`;
+  document.getElementById('editV4').value = r.custom_v4 || '';
+  document.getElementById('editV6').value = r.custom_v6 || '';
+  document.getElementById('editTags').value = r.tags || '';
+  document.getElementById('editEnabled').checked = !!r.enabled;
+  document.getElementById('editModal').classList.add('show');
+}
+
+async function saveRegionEdit() {
+  const body = {
+    region_key: document.getElementById('editRegionKey').value,
+    custom_v4: document.getElementById('editV4').value.trim(),
+    custom_v6: document.getElementById('editV6').value.trim(),
+    tags: document.getElementById('editTags').value.trim(),
+    enabled: document.getElementById('editEnabled').checked,
+  };
+  await fetch('/api/region/update', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  closeModal('editModal');
+  fetchOverview();
+}
+
+function openAgentModal() {
+  const hubUrl = location.origin;
+  const token = STATE.hub_token;
+  document.getElementById('agentModalBody').innerHTML = `
+    <p><b>方式一：Docker Compose（推荐，BL / LD / 任意 VPS 通用）</b></p>
+    <pre>git clone https://github.com/songmuling/oracle_scanner.git
+cd oracle_scanner/agent
+cp .env.sample .env
+# 编辑 .env 填入以下参数：
+HUB_URL=${hubUrl}
+HUB_TOKEN=${token}
+NODE_ID=BL-电信
+USE_MARK=1
+
+docker compose up -d</pre>
+    <p><b>方式二：软路由 Python3 直接运行（零依赖）</b></p>
+    <pre>python3 agent/agent.py --hub ${hubUrl} --token ${token} --name BL-电信</pre>
+  `;
+  document.getElementById('agentModal').classList.add('show');
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.remove('show');
+}
+
+fetchOverview();
+setInterval(fetchOverview, 30000);
+</script>
+</body>
+</html>

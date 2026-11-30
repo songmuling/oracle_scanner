@@ -1,0 +1,23 @@
+services:
+  oracle-hub:
+    build: .
+    container_name: oracle-hub
+    restart: unless-stopped
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./data:/app/data
+      - ./static:/app/static
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONUNBUFFERED=1
+      - PROBE_INTERVAL_SEC=${PROBE_INTERVAL_SEC:-900}
+      - SIGNUP_INTERVAL_SEC=${SIGNUP_INTERVAL_SEC:-10800}
+      - HUB_TOKEN=${HUB_TOKEN:-}
+      - WEB_PASSWORD=${WEB_PASSWORD:-}
+      - WEBHOOK_URL=${WEBHOOK_URL:-}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

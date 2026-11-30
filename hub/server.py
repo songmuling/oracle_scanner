@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Oracle Scanner Hub - 中心调度、Oracle 可用区监控与双栈历史分析中心
+- Nezha 长轮询模式调度 Agent（BL 电信 / LD 联通 / 其他探针）
+- 15 分钟自动采集全量 Oracle 大区 IPv4/IPv6 延迟与丢包入库 (SQLite WAL)
+- 3 小时自动监控 Oracle Signup 可注册大区 + JS 自愈探测 + 新增区域告警
+- 本地 GeoLite2-ASN / Country 解析 + 绕路智能打标
+"""
+
+import base64
+import json
+import os
+import queue
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+DB_PATH = os.path.join(DATA_DIR, "oracle_scanner.db")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(STATIC_DIR, exist_ok=True)
+sys.path.insert(0, BASE_DIR)
+
+import geo  # noqa: E402
+import oracle_monitor  # noqa: E402
+
+DB_LOCK = threading.Lock()
+AGENTS_LOCK = threading.Lock()
+WAIT_LOCK = threading.Lock()
+COOLDOWN_LOCK = threading.Lock()
+
+AGENTS: dict[str, dict] = {}
+PENDING_WAITS: dict[str, dict] = {}
+LAST_ACTION_TS: dict[str, float] = {}
+
+PROBE_INTERVAL_SEC = int(os.environ.get("PROBE_INTERVAL_SEC", "900"))       # 15 min
+SIGNUP_INTERVAL_SEC = int(os.environ.get("SIGNUP_INTERVAL_SEC", "10800"))   # 3 hours
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "30"))
+WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "").strip()
+
+GEO_RESOLVER = geo.GeoResolver(DATA_DIR)
+HUB_TOKEN = ""
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    global HUB_TOKEN
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS regions (
+                    region_key TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    area TEXT NOT NULL,
+                    endpoint_host TEXT NOT NULL,
+                    resolved_v4 TEXT DEFAULT '',
+                    resolved_v6 TEXT DEFAULT '',
+                    custom_v4 TEXT DEFAULT '',
+                    custom_v6 TEXT DEFAULT '',
+                    is_signup_available INTEGER DEFAULT 0,
+                    tags TEXT DEFAULT '',
+                    enabled INTEGER DEFAULT 1,
+                    updated_at INTEGER DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS probe_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    region_key TEXT NOT NULL,
+                    family INTEGER NOT NULL,
+                    target_ip TEXT NOT NULL,
+                    min_ms REAL,
+                    median_ms REAL,
+                    avg_ms REAL,
+                    jitter_ms REAL,
+                    loss_pct REAL NOT NULL,
+                    error TEXT DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_probe_region_ts ON probe_results(region_key, ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_probe_ts ON probe_results(ts DESC);
+
+                CREATE TABLE IF NOT EXISTS traceroute_cache (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    region_key TEXT NOT NULL,
+                    family INTEGER NOT NULL,
+                    target_ip TEXT NOT NULL,
+                    reached INTEGER DEFAULT 0,
+                    elapsed_ms REAL DEFAULT 0,
+                    route_tag TEXT DEFAULT '',
+                    hops_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_trace_region_ts ON traceroute_cache(region_key, ts DESC);
+
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    level TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT DEFAULT '',
+                    acked INTEGER DEFAULT 0
+                );
+                """
+            )
+            # 初始化 HUB_TOKEN
+            env_token = os.environ.get("HUB_TOKEN", "").strip()
+            row = conn.execute("SELECT value FROM app_meta WHERE key='hub_token'").fetchone()
+            if env_token:
+                HUB_TOKEN = env_token
+                conn.execute("INSERT OR REPLACE INTO app_meta(key, value) VALUES('hub_token', ?)", (HUB_TOKEN,))
+            elif row and row["value"]:
+                HUB_TOKEN = row["value"]
+            else:
+                HUB_TOKEN = secrets.token_hex(16)
+                conn.execute("INSERT OR REPLACE INTO app_meta(key, value) VALUES('hub_token', ?)", (HUB_TOKEN,))
+
+            # 初始化默认 signup_api_url
+            row_api = conn.execute("SELECT value FROM app_meta WHERE key='signup_api_url'").fetchone()
+            if not row_api:
+                conn.execute(
+                    "INSERT INTO app_meta(key, value) VALUES('signup_api_url', ?)",
+                    (oracle_monitor.DEFAULT_SIGNUP_API,),
+                )
+
+            # 写入种子大区
+            now = int(time.time())
+            for rkey, (dname, area) in oracle_monitor.SEED_REGIONS.items():
+                ep = f"objectstorage.{rkey}.oraclecloud.com"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO regions(region_key, display_name, area, endpoint_host, updated_at)
+                    VALUES(?, ?, ?, ?, ?)
+                    """,
+                    (rkey, dname, area, ep, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_meta(key: str, default: str = "") -> str:
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+            return row["value"] if row and row["value"] is not None else default
+        finally:
+            conn.close()
+
+
+def set_meta(key: str, value: str) -> None:
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            conn.execute("INSERT OR REPLACE INTO app_meta(key, value) VALUES(?, ?)", (key, value))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def add_alert(level: str, title: str, detail: str = "") -> None:
+    now = int(time.time())
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO alerts(ts, level, title, detail, acked) VALUES(?, ?, ?, ?, 0)",
+                (now, level, title, detail),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    webhook = os.environ.get("WEBHOOK_URL", "").strip() or get_meta("webhook_url", "")
+    if webhook and level in ("success", "warn", "highlight"):
+        try:
+            payload = json.dumps({"title": title, "text": f"{title}\n{detail}", "detail": detail}).encode("utf-8")
+            req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=8)
+        except Exception:
+            pass
+
+
+def sync_regions_and_dns() -> dict:
+    """
+    同步 Oracle public_ip_ranges.json 并解析每个区域 endpoint 的 IPv4/IPv6
+    """
+    discovered = 0
+    try:
+        pub = oracle_monitor.fetch_public_ip_ranges()
+    except Exception as exc:
+        pub = {}
+        print(f"[!] fetch_public_ip_ranges failed: {exc}", flush=True)
+
+    now = int(time.time())
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            for rkey in pub.keys():
+                exists = conn.execute("SELECT 1 FROM regions WHERE region_key=?", (rkey,)).fetchone()
+                if not exists:
+                    area = oracle_monitor.guess_area(rkey)
+                    ep = f"objectstorage.{rkey}.oraclecloud.com"
+                    conn.execute(
+                        """
+                        INSERT INTO regions(region_key, display_name, area, endpoint_host, updated_at)
+                        VALUES(?, ?, ?, ?, ?)
+                        """,
+                        (rkey, rkey, area, ep, now),
+                    )
+                    discovered += 1
+            conn.commit()
+            rows = conn.execute("SELECT region_key, endpoint_host FROM regions WHERE enabled=1").fetchall()
+        finally:
+            conn.close()
+
+    resolved_count = 0
+    for row in rows:
+        v4, v6 = oracle_monitor.resolve_endpoint_ips(row["endpoint_host"])
+        if v4 or v6:
+            resolved_count += 1
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                conn.execute(
+                    """
+                    UPDATE regions
+                    SET resolved_v4 = COALESCE(NULLIF(?, ''), resolved_v4),
+                        resolved_v6 = COALESCE(NULLIF(?, ''), resolved_v6),
+                        updated_at = ?
+                    WHERE region_key = ?
+                    """,
+                    (v4 or "", v6 or "", now, row["region_key"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    set_meta("last_ip_ranges_sync", str(now))
+    return {"discovered": discovered, "resolved": resolved_count, "total": len(rows)}
+
+
+def run_signup_check() -> dict:
+    api_url = get_meta("signup_api_url", oracle_monitor.DEFAULT_SIGNUP_API)
+    res = oracle_monitor.check_signup_regions(api_url)
+    now = int(time.time())
+    set_meta("last_signup_check", str(now))
+
+    if not res["ok"]:
+        if res.get("rate_limited"):
+            print(f"[!] Signup API rate limited: {res.get('error')}", flush=True)
+        else:
+            add_alert("warn", "Oracle 注册区域接口异常", res.get("error", ""))
+        return res
+
+    if res.get("api_url") and res["api_url"] != api_url:
+        set_meta("signup_api_url", res["api_url"])
+        add_alert("info", "Oracle 注册接口已自动自愈更新", res.get("healed_msg", res["api_url"]))
+
+    avail_keys = set()
+    for item in res["regions"]:
+        rid = item["id"].lower()
+        rname = item["regionName"].lower()
+        for k in (rid, rname):
+            if k:
+                avail_keys.add(k)
+
+    # 比对历史集合
+    prev_raw = get_meta("last_home_regions", "")
+    prev_set = set(json.loads(prev_raw)) if prev_raw else set()
+    if prev_set:
+        added = sorted(avail_keys - prev_set)
+        if added:
+            add_alert(
+                "highlight",
+                f"Oracle 注册可用区新增: {', '.join(added)}",
+                "检测到 signup-api 返回的可用 Home Region 列表有新增区域，可前往注册确认。",
+            )
+
+    if res.get("kulai_hits"):
+        names = [f"{x['id']} ({x['regionName']})" for x in res["kulai_hits"]]
+        add_alert("highlight", "发现马来西亚 Kulai 可注册!", ", ".join(names))
+
+    set_meta("last_home_regions", json.dumps(sorted(avail_keys)))
+
+    # 更新 regions 表中的 is_signup_available
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            all_rows = conn.execute("SELECT region_key FROM regions").fetchall()
+            for row in all_rows:
+                rk = row["region_key"].lower()
+                # signup API 的 id 有时是 ap-tokyo-1 或缩写，做精确或前缀包含匹配
+                matched = 1 if (rk in avail_keys or any(rk in ak or ak in rk for ak in avail_keys if len(ak) >= 5)) else 0
+                conn.execute("UPDATE regions SET is_signup_available=? WHERE region_key=?", (matched, row["region_key"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+    return res
+
+
+def get_online_agents() -> list[dict]:
+    now = time.time()
+    out = []
+    with AGENTS_LOCK:
+        for ag in AGENTS.values():
+            if now - ag["last_seen"] <= 45:
+                out.append(ag)
+    return out
+
+
+def build_ping_targets() -> list[dict]:
+    targets = []
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                """
+                SELECT region_key, resolved_v4, resolved_v6, custom_v4, custom_v6
+                FROM regions WHERE enabled=1
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+
+    for r in rows:
+        ip4 = (r["custom_v4"] or r["resolved_v4"] or "").strip()
+        ip6 = (r["custom_v6"] or r["resolved_v6"] or "").strip()
+        if ip4:
+            targets.append({"region": r["region_key"], "ip": ip4, "family": 4, "port": 443})
+        if ip6:
+            targets.append({"region": r["region_key"], "ip": ip6, "family": 6, "port": 443})
+    return targets
+
+
+def dispatch_batch_ping_to_all() -> dict:
+    online = get_online_agents()
+    if not online:
+        return {"ok": False, "error": "当前无在线探针节点"}
+    targets = build_ping_targets()
+    if not targets:
+        return {"ok": False, "error": "无可用测速目标 IP"}
+
+    dispatched = []
+    for ag in online:
+        tid = f"ping_{secrets.token_hex(6)}"
+        ag["task_queue"].put({
+            "task_id": tid,
+            "type": "batch_ping",
+            "targets": targets,
+            "rounds": 6,
+            "timeout": 2.0,
+            "concurrency": 4,
+        })
+        dispatched.append({"node_name": ag["node_name"], "task_id": tid})
+    set_meta("last_probe_dispatch", str(int(time.time())))
+    return {"ok": True, "dispatched": dispatched, "target_count": len(targets)}
+
+
+def wait_for_task(task_id: str, timeout: float = 12.0) -> dict | None:
+    ev = threading.Event()
+    holder: dict = {"event": ev, "result": None}
+    with WAIT_LOCK:
+        PENDING_WAITS[task_id] = holder
+    ev.wait(timeout=timeout)
+    with WAIT_LOCK:
+        PENDING_WAITS.pop(task_id, None)
+    return holder["result"]
+
+
+def scheduler_loop() -> None:
+    time.sleep(3)
+    # 启动初始化：检查 MMDB、同步 Region IP、首次检查 Signup API
+    if not GEO_RESOLVER.status()["asn_ready"] or not GEO_RESOLVER.status()["country_ready"]:
+        print("[*] GeoLite2 MMDB 未就绪，尝试后台下载...", flush=True)
+        dl = geo.download_mmdb_files(DATA_DIR)
+        print(f"[*] MMDB 下载结果: {dl}", flush=True)
+        GEO_RESOLVER.reload()
+
+    sync_regions_and_dns()
+    run_signup_check()
+
+    last_probe = 0.0
+    last_signup = time.time()
+    last_sync = time.time()
+
+    while True:
+        now = time.time()
+        if now - last_probe >= PROBE_INTERVAL_SEC:
+            if get_online_agents():
+                dispatch_batch_ping_to_all()
+                last_probe = now
+        if now - last_signup >= SIGNUP_INTERVAL_SEC:
+            run_signup_check()
+            last_signup = now
+        if now - last_sync >= 86400:
+            sync_regions_and_dns()
+            # 清理过期明细
+            cutoff = int(now - RETENTION_DAYS * 86400)
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute("DELETE FROM probe_results WHERE ts < ?", (cutoff,))
+                    conn.execute("DELETE FROM traceroute_cache WHERE ts < ?", (cutoff,))
+                    conn.commit()
+                finally:
+                    conn.close()
+            last_sync = now
+        time.sleep(5)
+
+
+class HubHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, code: int, obj: dict) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict:
+        clen = int(self.headers.get("Content-Length", "0"))
+        if clen <= 0:
+            return {}
+        raw = self.rfile.read(clen)
+        return json.loads(raw.decode("utf-8"))
+
+    def _check_agent_auth(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        if auth == f"Bearer {HUB_TOKEN}":
+            return True
+        self._send_json(401, {"ok": False, "error": "unauthorized"})
+        return False
+
+    def _check_web_auth(self) -> bool:
+        if not WEB_PASSWORD:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth[6:]).decode("utf-8")
+                _user, pwd = decoded.split(":", 1)
+                if secrets.compare_digest(pwd, WEB_PASSWORD):
+                    return True
+            except Exception:
+                pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Oracle Scanner"')
+        self.send_header("Content-Length", "12")
+        self.end_headers()
+        self.wfile.write(b"Unauthorized")
+        return False
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/agent/poll":
+            if not self._check_agent_auth():
+                return
+            agent_id = (qs.get("agent_id") or [""])[0]
+            with AGENTS_LOCK:
+                ag = AGENTS.get(agent_id)
+                if not ag:
+                    self._send_json(404, {"ok": False, "error": "not_registered"})
+                    return
+                ag["last_seen"] = time.time()
+                tq = ag["task_queue"]
+            try:
+                task = tq.get(timeout=25.0)
+                self._send_json(200, {"ok": True, "task": task})
+            except queue.Empty:
+                with AGENTS_LOCK:
+                    if agent_id in AGENTS:
+                        AGENTS[agent_id]["last_seen"] = time.time()
+                self._send_json(200, {"ok": True, "task": None})
+            return
+
+        if not self._check_web_auth():
+            return
+
+        if path == "/" or path == "/index.html":
+            index_file = os.path.join(STATIC_DIR, "index.html")
+            if not os.path.exists(index_file):
+                self._send_json(404, {"error": "index.html missing"})
+                return
+            with open(index_file, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/overview":
+            now = time.time()
+            with AGENTS_LOCK:
+                agents_list = [
+                    {
+                        "agent_id": a["agent_id"],
+                        "node_name": a["node_name"],
+                        "version": a["version"],
+                        "arch": a["arch"],
+                        "os": a["os"],
+                        "use_mark": a["use_mark"],
+                        "remote_ip": a["remote_ip"],
+                        "last_seen": int(a["last_seen"]),
+                        "online": (now - a["last_seen"]) <= 45,
+                    }
+                    for a in AGENTS.values()
+                ]
+
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    reg_rows = [dict(r) for r in conn.execute("SELECT * FROM regions ORDER BY area, region_key").fetchall()]
+                    # 每个 (region_key, node_name, family) 取最新一条
+                    latest_rows = conn.execute(
+                        """
+                        SELECT p.*
+                        FROM probe_results p
+                        INNER JOIN (
+                            SELECT region_key, node_name, family, MAX(id) AS max_id
+                            FROM probe_results
+                            WHERE ts >= ?
+                            GROUP BY region_key, node_name, family
+                        ) t ON p.id = t.max_id
+                        """,
+                        (int(now - 86400),),
+                    ).fetchall()
+                    alerts = [
+                        dict(a)
+                        for a in conn.execute("SELECT * FROM alerts WHERE acked=0 ORDER BY id DESC LIMIT 20").fetchall()
+                    ]
+                finally:
+                    conn.close()
+
+            matrix: dict[str, dict] = {}
+            for row in latest_rows:
+                rk = row["region_key"]
+                nn = row["node_name"]
+                fam = str(row["family"])
+                matrix.setdefault(rk, {}).setdefault(nn, {})[fam] = {
+                    "ts": row["ts"],
+                    "ip": row["target_ip"],
+                    "min_ms": row["min_ms"],
+                    "median_ms": row["median_ms"],
+                    "avg_ms": row["avg_ms"],
+                    "jitter_ms": row["jitter_ms"],
+                    "loss_pct": row["loss_pct"],
+                    "error": row["error"],
+                }
+
+            self._send_json(200, {
+                "ok": True,
+                "hub_token": HUB_TOKEN,
+                "geo_status": GEO_RESOLVER.status(),
+                "last_probe_dispatch": int(get_meta("last_probe_dispatch", "0") or 0),
+                "last_signup_check": int(get_meta("last_signup_check", "0") or 0),
+                "agents": agents_list,
+                "regions": reg_rows,
+                "matrix": matrix,
+                "alerts": alerts,
+            })
+            return
+
+        if path == "/api/history":
+            region = (qs.get("region") or [""])[0]
+            hours = min(168, max(1, int((qs.get("hours") or ["24"])[0])))
+            since = int(time.time() - hours * 3600)
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT ts, node_name, family, median_ms, min_ms, loss_pct
+                            FROM probe_results
+                            WHERE region_key = ? AND ts >= ?
+                            ORDER BY ts ASC
+                            """,
+                            (region, since),
+                        ).fetchall()
+                    ]
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True, "region": region, "hours": hours, "series": rows})
+            return
+
+        self._send_json(404, {"error": "not_found"})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+
+        if path == "/api/agent/register":
+            if not self._check_agent_auth():
+                return
+            body = self._read_json()
+            agent_id = str(body.get("agent_id") or "").strip()
+            node_name = str(body.get("node_name") or agent_id).strip()
+            if not agent_id:
+                self._send_json(400, {"ok": False, "error": "missing agent_id"})
+                return
+            with AGENTS_LOCK:
+                existing = AGENTS.get(agent_id)
+                tq = existing["task_queue"] if existing else queue.Queue()
+                AGENTS[agent_id] = {
+                    "agent_id": agent_id,
+                    "node_name": node_name,
+                    "version": body.get("version", ""),
+                    "arch": body.get("arch", ""),
+                    "os": body.get("os", ""),
+                    "use_mark": bool(body.get("use_mark", True)),
+                    "remote_ip": self.client_address[0],
+                    "last_seen": time.time(),
+                    "task_queue": tq,
+                }
+            print(f"[+] Agent registered: {node_name} ({agent_id}) from {self.client_address[0]}", flush=True)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/agent/report":
+            if not self._check_agent_auth():
+                return
+            body = self._read_json()
+            agent_id = body.get("agent_id", "")
+            node_name = body.get("node_name", "")
+            task_id = body.get("task_id", "")
+            ttype = body.get("type", "")
+            now = int(time.time())
+
+            with AGENTS_LOCK:
+                if agent_id in AGENTS:
+                    AGENTS[agent_id]["last_seen"] = time.time()
+
+            if ttype == "batch_ping" and body.get("ok"):
+                rows = body.get("results", [])
+                with DB_LOCK:
+                    conn = get_conn()
+                    try:
+                        conn.executemany(
+                            """
+                            INSERT INTO probe_results(
+                                ts, agent_id, node_name, region_key, family, target_ip,
+                                min_ms, median_ms, avg_ms, jitter_ms, loss_pct, error
+                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [
+                                (
+                                    now, agent_id, node_name, r.get("region", ""),
+                                    int(r.get("family", 4)), r.get("ip", ""),
+                                    r.get("min_ms"), r.get("median_ms"), r.get("avg_ms"),
+                                    r.get("jitter_ms"), float(r.get("loss_pct", 100.0)),
+                                    r.get("error", ""),
+                                )
+                                for r in rows
+                            ],
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            elif ttype == "traceroute" and body.get("ok"):
+                tr = body.get("result", {})
+                rkey = body.get("region", "")
+                hops, rtag = GEO_RESOLVER.enrich_hops(tr.get("hops", []), rkey)
+                tr["hops"] = hops
+                tr["route_tag"] = rtag
+                body["result"] = tr
+                with DB_LOCK:
+                    conn = get_conn()
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO traceroute_cache(
+                                ts, agent_id, node_name, region_key, family, target_ip,
+                                reached, elapsed_ms, route_tag, hops_json
+                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                now, agent_id, node_name, rkey, int(tr.get("family", 4)),
+                                tr.get("ip", ""), 1 if tr.get("reached") else 0,
+                                float(tr.get("elapsed_ms", 0)), rtag, json.dumps(hops, ensure_ascii=False),
+                            ),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            elif ttype == "custom_probe" and body.get("ok"):
+                if body.get("trace_v4"):
+                    hops4, tag4 = GEO_RESOLVER.enrich_hops(body["trace_v4"].get("hops", []))
+                    body["trace_v4"]["hops"] = hops4
+                    body["trace_v4"]["route_tag"] = tag4
+                if body.get("trace_v6"):
+                    hops6, tag6 = GEO_RESOLVER.enrich_hops(body["trace_v6"].get("hops", []))
+                    body["trace_v6"]["hops"] = hops6
+                    body["trace_v6"]["route_tag"] = tag6
+
+            with WAIT_LOCK:
+                holder = PENDING_WAITS.get(task_id)
+                if holder:
+                    holder["result"] = body
+                    holder["event"].set()
+
+            self._send_json(200, {"ok": True})
+            return
+
+        if not self._check_web_auth():
+            return
+
+        body = self._read_json()
+
+        if path == "/api/probe/now":
+            with COOLDOWN_LOCK:
+                last = LAST_ACTION_TS.get("probe_now", 0.0)
+                if time.time() - last < 20.0:
+                    self._send_json(429, {"ok": False, "error": "操作太频繁，请 20 秒后再试"})
+                    return
+                LAST_ACTION_TS["probe_now"] = time.time()
+            self._send_json(200, dispatch_batch_ping_to_all())
+            return
+
+        if path == "/api/traceroute":
+            region = str(body.get("region", "")).strip()
+            family = int(body.get("family", 4))
+            custom_ip = str(body.get("ip", "")).strip()
+
+            if not custom_ip and region:
+                with DB_LOCK:
+                    conn = get_conn()
+                    try:
+                        r = conn.execute("SELECT * FROM regions WHERE region_key=?", (region,)).fetchone()
+                    finally:
+                        conn.close()
+                if r:
+                    custom_ip = (r["custom_v6"] or r["resolved_v6"]) if family == 6 else (r["custom_v4"] or r["resolved_v4"])
+
+            if not custom_ip:
+                self._send_json(400, {"ok": False, "error": f"该区域暂无可用 IPv{family} 地址"})
+                return
+
+            online = get_online_agents()
+            if not online:
+                self._send_json(400, {"ok": False, "error": "当前无在线探针"})
+                return
+
+            # 并发向所有在线探针发起实时 Traceroute 并等待结果
+            tasks = []
+            for ag in online:
+                tid = f"tr_{secrets.token_hex(6)}"
+                ag["task_queue"].put({
+                    "task_id": tid,
+                    "type": "traceroute",
+                    "region": region,
+                    "ip": custom_ip,
+                    "family": family,
+                    "port": 443,
+                    "max_ttl": 24,
+                    "timeout": 2.2,
+                })
+                tasks.append((ag["node_name"], tid))
+
+            results = {}
+            threads = []
+
+            def _wait(nname: str, tid: str):
+                res = wait_for_task(tid, timeout=10.0)
+                results[nname] = res or {"ok": False, "error": "timeout"}
+
+            for nname, tid in tasks:
+                t = threading.Thread(target=_wait, args=(nname, tid))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+
+            self._send_json(200, {"ok": True, "region": region, "family": family, "ip": custom_ip, "nodes": results})
+            return
+
+        if path == "/api/custom_probe":
+            target = str(body.get("target", "")).strip()
+            port = int(body.get("port", 443))
+            if not target:
+                self._send_json(400, {"ok": False, "error": "请输入 IP 或域名"})
+                return
+            online = get_online_agents()
+            if not online:
+                self._send_json(400, {"ok": False, "error": "当前无在线探针"})
+                return
+
+            tasks = []
+            for ag in online:
+                tid = f"cp_{secrets.token_hex(6)}"
+                ag["task_queue"].put({
+                    "task_id": tid,
+                    "type": "custom_probe",
+                    "target": target,
+                    "port": port,
+                    "traceroute": True,
+                })
+                tasks.append((ag["node_name"], tid))
+
+            results = {}
+            threads = []
+
+            def _wait_cp(nname: str, tid: str):
+                res = wait_for_task(tid, timeout=15.0)
+                results[nname] = res or {"ok": False, "error": "timeout"}
+
+            for nname, tid in tasks:
+                t = threading.Thread(target=_wait_cp, args=(nname, tid))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+
+            self._send_json(200, {"ok": True, "target": target, "port": port, "nodes": results})
+            return
+
+        if path == "/api/region/update":
+            rkey = str(body.get("region_key", "")).strip()
+            if not rkey:
+                self._send_json(400, {"ok": False, "error": "missing region_key"})
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        """
+                        UPDATE regions
+                        SET custom_v4=?, custom_v6=?, tags=?, enabled=?, updated_at=?
+                        WHERE region_key=?
+                        """,
+                        (
+                            str(body.get("custom_v4", "")).strip(),
+                            str(body.get("custom_v6", "")).strip(),
+                            str(body.get("tags", "")).strip(),
+                            1 if body.get("enabled", True) else 0,
+                            int(time.time()),
+                            rkey,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/oracle/check_signup":
+            with COOLDOWN_LOCK:
+                last = LAST_ACTION_TS.get("signup_check", 0.0)
+                if time.time() - last < 60.0:
+                    self._send_json(429, {"ok": False, "error": "Oracle 注册接口有频控限制，请 60 秒后再试"})
+                    return
+                LAST_ACTION_TS["signup_check"] = time.time()
+            self._send_json(200, run_signup_check())
+            return
+
+        if path == "/api/alerts/ack":
+            aid = body.get("id")
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    if aid:
+                        conn.execute("UPDATE alerts SET acked=1 WHERE id=?", (int(aid),))
+                    else:
+                        conn.execute("UPDATE alerts SET acked=1")
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/mmdb/download":
+            dl = geo.download_mmdb_files(DATA_DIR)
+            st = GEO_RESOLVER.reload()
+            self._send_json(200, {"ok": True, "download": dl, "status": st})
+            return
+
+        self._send_json(404, {"error": "not_found"})
+
+
+def main() -> None:
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "8089"))
+    init_db()
+    print(f"[*] Oracle Scanner Hub starting on 0.0.0.0:{port}", flush=True)
+    print(f"[*] HUB_TOKEN: {HUB_TOKEN}", flush=True)
+    print(f"[*] GeoIP status: {GEO_RESOLVER.status()}", flush=True)
+
+    t = threading.Thread(target=scheduler_loop, daemon=True)
+    t.start()
+
+    srv = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        GEO_RESOLVER.close()
+
+
+if __name__ == "__main__":
+    main()

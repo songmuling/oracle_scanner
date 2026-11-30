@@ -1,0 +1,25 @@
+services:
+  oracle-agent:
+    image: python:3.12-alpine
+    container_name: oracle-agent
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    working_dir: /app
+    volumes:
+      - ./:/app
+    command: python agent.py
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONUNBUFFERED=1
+      - HUB_URL=${HUB_URL:-http://127.0.0.1:8089}
+      - HUB_TOKEN=${HUB_TOKEN:-}
+      - NODE_ID=${NODE_ID:-Probe-Node}
+      - USE_MARK=${USE_MARK:-1}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
