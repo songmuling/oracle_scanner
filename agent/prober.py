@@ -242,7 +242,106 @@ def probe_traceroute(ip: str, family: int = 4, port: int = 443,
     reached = False
 
     try:
-        # 1. 错峰并发发出 TTL 1..max_ttl 的非阻塞 TCP SYN
+        # Helper: 处理当前就绪的 ICMP 回包与终点 TCP SYN+ACK
+        def _drain_events(wait_s: float) -> None:
+            nonlocal reached
+            active_tcp = [p["sock"] for p in probes.values() if not p["done"]]
+            try:
+                rlist, wlist, _ = select.select([icmp_sock], active_tcp, [], wait_s)
+            except OSError:
+                return
+
+            now = time.perf_counter()
+            sock_to_probe = {p["sock"]: p for p in probes.values() if not p["done"]}
+            for ws in wlist:
+                p = sock_to_probe.get(ws)
+                if not p:
+                    continue
+                err = ws.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err in (0, errno.ECONNREFUSED):
+                    ttl_w = p["ttl"]
+                    rtt = round((now - p["sent"]) * 1000.0, 2)
+                    hops[ttl_w] = {
+                        "ttl": ttl_w,
+                        "ip": norm_target_ip,
+                        "rtt_ms": rtt,
+                        "reached": True,
+                    }
+                    reached = True
+                    p["done"] = True
+                    set_linger_rst(ws)
+                    try:
+                        ws.close()
+                    except OSError:
+                        pass
+
+            if icmp_sock in rlist:
+                while True:
+                    try:
+                        pkt, addr = icmp_sock.recvfrom(4096)
+                    except (BlockingIOError, OSError):
+                        break
+
+                    now_pkt = time.perf_counter()
+                    hop_ip = addr[0].split("%")[0]
+
+                    if family == 4:
+                        if len(pkt) < 28:
+                            continue
+                        ihl = (pkt[0] & 0x0F) * 4
+                        if len(pkt) < ihl + 8 + 20 + 2:
+                            continue
+                        icmp_type = pkt[ihl]
+                        if icmp_type not in (11, 3):
+                            continue
+                        inner_off = ihl + 8
+                        inner_ihl = (pkt[inner_off] & 0x0F) * 4
+                        if len(pkt) < inner_off + inner_ihl + 2:
+                            continue
+                        inner_dst = socket.inet_ntop(
+                            socket.AF_INET, pkt[inner_off + 16:inner_off + 20]
+                        )
+                        if inner_dst != norm_target_ip:
+                            continue
+                        src_port = struct.unpack(
+                            "!H", pkt[inner_off + inner_ihl:inner_off + inner_ihl + 2]
+                        )[0]
+                        is_unreach = (icmp_type == 3)
+                    else:
+                        if len(pkt) < 8 + 40 + 2:
+                            continue
+                        icmp_type = pkt[0]
+                        if icmp_type not in (3, 1):
+                            continue
+                        inner_off = 8
+                        try:
+                            inner_dst = str(ipaddress.IPv6Address(pkt[inner_off + 24:inner_off + 40]))
+                        except Exception:
+                            continue
+                        if inner_dst != norm_target_ip:
+                            continue
+                        src_port = struct.unpack("!H", pkt[inner_off + 40:inner_off + 42])[0]
+                        is_unreach = (icmp_type == 1)
+
+                    p = probes.get(src_port)
+                    if p and not p["done"]:
+                        ttl_p = p["ttl"]
+                        rtt = round((now_pkt - p["sent"]) * 1000.0, 2)
+                        hops[ttl_p] = {
+                            "ttl": ttl_p,
+                            "ip": hop_ip,
+                            "rtt_ms": rtt,
+                            "reached": is_unreach,
+                        }
+                        if is_unreach:
+                            reached = True
+                        p["done"] = True
+                        try:
+                            p["sock"].close()
+                        except OSError:
+                            pass
+
+        # 1. 错峰并发发出 TTL 1..max_ttl 的非阻塞 TCP SYN，并在间隔内实时收包
         for ttl in range(1, max_ttl + 1):
             tsock = socket.socket(af, socket.SOCK_STREAM)
             tsock.setblocking(False)
@@ -272,122 +371,18 @@ def probe_traceroute(ip: str, family: int = 4, port: int = 443,
                 "done": False,
             }
             if interval_ms > 0:
-                time.sleep(interval_ms / 1000.0)
+                _drain_events(interval_ms / 1000.0)
 
-        # 2. 统一事件循环收集 ICMP 超时包 & 终点 TCP SYN+ACK
+        # 2. 统一事件循环继续收齐剩余回包
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
             active_tcp = [p["sock"] for p in probes.values() if not p["done"]]
             if not active_tcp:
                 break
-
             wait_s = min(0.05, max(0.005, deadline - time.perf_counter()))
-            try:
-                rlist, wlist, _ = select.select([icmp_sock], active_tcp, [], wait_s)
-            except OSError:
-                break
-
-            now = time.perf_counter()
-
-            # 2a. 检查是否已到达终点（connect 完成或被拒）
-            sock_to_probe = {p["sock"]: p for p in probes.values() if not p["done"]}
-            for ws in wlist:
-                p = sock_to_probe.get(ws)
-                if not p:
-                    continue
-                err = ws.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if err in (0, errno.ECONNREFUSED):
-                    ttl = p["ttl"]
-                    rtt = round((now - p["sent"]) * 1000.0, 2)
-                    hops[ttl] = {
-                        "ttl": ttl,
-                        "ip": norm_target_ip,
-                        "rtt_ms": rtt,
-                        "reached": True,
-                    }
-                    reached = True
-                    p["done"] = True
-                    set_linger_rst(ws)
-                    try:
-                        ws.close()
-                    except OSError:
-                        pass
-                elif err != errno.EINPROGRESS:
-                    # 非到达性错误（如 EHOSTUNREACH），等 ICMP 回包或超时
-                    pass
-
-            # 2b. 读取 ICMP / ICMPv6 回包
-            if icmp_sock in rlist:
-                while True:
-                    try:
-                        pkt, addr = icmp_sock.recvfrom(4096)
-                    except BlockingIOError:
-                        break
-                    except OSError:
-                        break
-
-                    now_pkt = time.perf_counter()
-                    hop_ip = addr[0].split("%")[0]
-
-                    if family == 4:
-                        if len(pkt) < 28:
-                            continue
-                        ihl = (pkt[0] & 0x0F) * 4
-                        if len(pkt) < ihl + 8 + 20 + 2:
-                            continue
-                        icmp_type = pkt[ihl]
-                        if icmp_type not in (11, 3):
-                            continue
-                        inner_off = ihl + 8
-                        inner_ihl = (pkt[inner_off] & 0x0F) * 4
-                        if len(pkt) < inner_off + inner_ihl + 2:
-                            continue
-                        inner_dst = socket.inet_ntop(
-                            socket.AF_INET, pkt[inner_off + 16:inner_off + 20]
-                        )
-                        if inner_dst != norm_target_ip:
-                            continue
-                        src_port = struct.unpack(
-                            "!H", pkt[inner_off + inner_ihl:inner_off + inner_ihl + 2]
-                        )[0]
-                        is_unreach = (icmp_type == 3)
-                    else:
-                        # AF_INET6 RAW ICMPV6 内核已剥离外层 IPv6 头
-                        if len(pkt) < 8 + 40 + 2:
-                            continue
-                        icmp_type = pkt[0]
-                        if icmp_type not in (3, 1):  # 3=Time Exceeded, 1=Dest Unreachable
-                            continue
-                        inner_off = 8
-                        try:
-                            inner_dst = str(ipaddress.IPv6Address(pkt[inner_off + 24:inner_off + 40]))
-                        except Exception:
-                            continue
-                        if inner_dst != norm_target_ip:
-                            continue
-                        src_port = struct.unpack("!H", pkt[inner_off + 40:inner_off + 42])[0]
-                        is_unreach = (icmp_type == 1)
-
-                    p = probes.get(src_port)
-                    if p and not p["done"]:
-                        ttl = p["ttl"]
-                        rtt = round((now_pkt - p["sent"]) * 1000.0, 2)
-                        hops[ttl] = {
-                            "ttl": ttl,
-                            "ip": hop_ip,
-                            "rtt_ms": rtt,
-                            "reached": is_unreach,
-                        }
-                        if is_unreach:
-                            reached = True
-                        p["done"] = True
-                        try:
-                            p["sock"].close()
-                        except OSError:
-                            pass
+            _drain_events(wait_s)
 
             if reached:
-                # 已到达终点，最多再等 150ms 收齐前面在途的跳点
                 min_reached_ttl = min((h["ttl"] for h in hops.values() if h.get("reached")), default=max_ttl)
                 all_earlier_done = all(ttl in hops for ttl in range(1, min_reached_ttl + 1))
                 if all_earlier_done:
