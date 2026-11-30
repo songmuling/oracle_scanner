@@ -600,8 +600,13 @@ function renderTraceCard(nodeName, resObj) {
   `;
 }
 
+function getRegionLabel(region) {
+  const r = (STATE.regions || []).find(x => x.region_key === region);
+  return r ? r.display_name : region;
+}
+
 async function openCachedTrace(region, family) {
-  document.getElementById('traceTitle').textContent = `缓存路由详情: ${region} (IPv${family})`;
+  document.getElementById('traceTitle').textContent = `缓存路由详情: ${getRegionLabel(region)} (IPv${family})`;
   document.getElementById('traceBody').innerHTML = '<div>⏳ 加载缓存路由...</div>';
   openModal('traceModal');
   const res = await fetch(`/api/traceroute/cached?region=${encodeURIComponent(region)}&family=${family}`);
@@ -621,7 +626,7 @@ async function openCachedTrace(region, family) {
 }
 
 async function runTraceroute(region, family) {
-  document.getElementById('traceTitle').textContent = `实时 Traceroute: ${region} (IPv${family})`;
+  document.getElementById('traceTitle').textContent = `实时 Traceroute: ${getRegionLabel(region)} (IPv${family})`;
   document.getElementById('traceBody').innerHTML = '<div>⏳ 正在所有在线探针并发追踪路由（约 2~3 秒）...</div>';
   openModal('traceModal');
 
@@ -825,7 +830,9 @@ document.addEventListener('click', (e) => {
   const wrap = document.getElementById('gearWrap');
   if (wrap && !wrap.contains(e.target)) closeGearMenu();
   if (e.target && e.target.classList && e.target.classList.contains('modal-mask')) {
-    closeModal(e.target.id);
+    if (e.target.id !== 'editModal' && e.target.id !== 'addCustomModal') {
+      closeModal(e.target.id);
+    }
   }
 });
 
