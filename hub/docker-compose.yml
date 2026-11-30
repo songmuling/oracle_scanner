@@ -15,6 +15,7 @@ services:
       - SIGNUP_INTERVAL_SEC=${SIGNUP_INTERVAL_SEC:-10800}
       - HUB_TOKEN=${HUB_TOKEN:-}
       - WEB_PASSWORD=${WEB_PASSWORD:-}
+      - FEISHU_WEBHOOK=${FEISHU_WEBHOOK:-}
       - WEBHOOK_URL=${WEBHOOK_URL:-}
     logging:
       driver: "json-file"

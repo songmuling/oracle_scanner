@@ -198,14 +198,29 @@ def add_alert(level: str, title: str, detail: str = "") -> None:
         finally:
             conn.close()
 
+    feishu_val = os.environ.get("FEISHU_WEBHOOK", "").strip() or get_meta("feishu_webhook", "")
     webhook = os.environ.get("WEBHOOK_URL", "").strip() or get_meta("webhook_url", "")
-    if webhook and level in ("success", "warn", "highlight"):
+    target_url = ""
+    is_feishu = False
+
+    if feishu_val:
+        target_url = feishu_val if feishu_val.startswith("http") else f"https://open.feishu.cn/open-apis/bot/v2/hook/{feishu_val}"
+        is_feishu = True
+    elif webhook:
+        target_url = webhook
+        is_feishu = ("open.feishu.cn" in webhook or "larksuite.com" in webhook)
+
+    if target_url and level in ("success", "warn", "highlight"):
         try:
-            payload = json.dumps({"title": title, "text": f"{title}\n{detail}", "detail": detail}).encode("utf-8")
-            req = urllib.request.Request(webhook, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            if is_feishu:
+                body = {"msg_type": "text", "content": {"text": f"【Oracle Scanner】{title}\n{detail}".strip()}}
+            else:
+                body = {"title": title, "text": f"{title}\n{detail}", "detail": detail}
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(target_url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
             urllib.request.urlopen(req, timeout=8)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[!] Webhook send failed: {exc}", flush=True)
 
 
 def sync_regions_and_dns() -> dict:
