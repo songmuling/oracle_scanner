@@ -155,6 +155,7 @@
   </div>
 
   <div class="alerts" id="alertsBox"></div>
+  <div class="card" id="recommendBar" style="padding:10px 14px;display:none;margin-bottom:12px;"></div>
 
   <div class="toolbar">
     <div class="tabs" id="areaTabs">
@@ -168,10 +169,14 @@
     </div>
     <div class="filters">
       <button class="sm primary" onclick="openAddCustomModal()">+ 添加自定义服务器</button>
+      <select id="sortMode" onchange="renderTable()">
+        <option value="latency">按综合延迟排序</option>
+        <option value="name">按大区名称排序</option>
+      </select>
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
-        <input type="checkbox" id="onlySignup" onchange="renderTable()" /> 仅看当前可注册区
+        <input type="checkbox" id="onlySignup" onchange="renderTable()" /> 仅看可注册区
       </label>
-      <input type="text" id="searchInput" placeholder="搜索大区代码 / 中文名 / 标签..." oninput="renderTable()" style="width:230px;" />
+      <input type="text" id="searchInput" placeholder="搜索大区代码 / 中文名 / 标签..." oninput="renderTable()" style="width:210px;" />
     </div>
   </div>
 
@@ -298,16 +303,59 @@ function renderRouteBadge(data, regionKey, family) {
   const routeTag = data.route_tag;
   if (!routeTag) return '';
   const tip = [routeTag, data.route_summary, data.trace_ts ? ('更新: ' + fmtTime(data.trace_ts)) : '', '(点击查看完整跳点)'].filter(Boolean).join('\n');
-  let cls = 'rt-other';
-  let txt = routeTag.split('·').pop().trim();
   if (routeTag.includes('绕')) {
-    cls = 'rt-detour';
-    txt = '绕路';
-  } else if (routeTag.includes('直连') || routeTag.includes('直达') || routeTag.includes('CN2') || routeTag.includes('9929')) {
-    cls = 'rt-direct';
-    txt = '直连';
+    return `<span class="rt-tag rt-detour" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">绕路</span>`;
   }
-  return `<span class="rt-tag ${cls}" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">${txt}</span>`;
+  if (routeTag.includes('直连') || routeTag.includes('直达') || routeTag.includes('CN2') || routeTag.includes('9929')) {
+    return `<span class="rt-tag rt-direct" style="cursor:pointer;" title="${tip.replace(/"/g, '&quot;')}" onclick="openCachedTrace('${regionKey}', ${family})">直连</span>`;
+  }
+  return '';
+}
+
+function getRegionScore(regionKey) {
+  const m = STATE.matrix[regionKey] || {};
+  const scores = [];
+  for (const nodeData of Object.values(m)) {
+    const vals = [];
+    for (const fam of ['4', '6']) {
+      const d = nodeData[fam];
+      if (d && d.median_ms !== null && d.median_ms !== undefined && d.loss_pct < 50) {
+        vals.push(d.median_ms + d.loss_pct * 5);
+      }
+    }
+    if (vals.length) scores.push(Math.min(...vals));
+  }
+  if (!scores.length) return 999999;
+  return scores.reduce((a, b) => a + b, 0) / scores.length;
+}
+
+function renderRecommendations() {
+  const bar = document.getElementById('recommendBar');
+  const candidates = (STATE.regions || [])
+    .filter(r => r.is_signup_available && r.area !== 'CUSTOM')
+    .map(r => ({ r, score: getRegionScore(r.region_key) }))
+    .filter(x => x.score < 999999)
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 5);
+  if (!candidates.length) {
+    bar.style.display = 'none';
+    return;
+  }
+  bar.style.display = 'block';
+  const chips = candidates.map((x, idx) => {
+    const m = STATE.matrix[x.r.region_key] || {};
+    const parts = (STATE.agents || []).map(a => {
+      const nd = m[a.node_name] || {};
+      const best = [nd['4'], nd['6']].filter(d => d && d.median_ms != null).sort((u, v) => u.median_ms - v.median_ms)[0];
+      return best ? `${a.node_name.split('-')[0]} ${Math.round(best.median_ms)}ms` : '';
+    }).filter(Boolean).join(' / ');
+    return `<button class="sm" style="border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.1);" onclick="openHistory('${x.r.region_key}', '${x.r.display_name}')">
+      <b>#${idx + 1} ${x.r.display_name}</b> <span style="color:var(--muted)">(${parts})</span>
+    </button>`;
+  }).join(' ');
+  bar.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+    <span style="font-weight:700;font-size:13px;color:#34d399;">🎯 当前可注册优选 Top 5：</span>${chips}
+  </div>`;
 }
 
 function renderCell(data, regionKey, family) {
@@ -324,6 +372,7 @@ async function fetchOverview() {
   STATE = await res.json();
   renderHeader();
   renderAlerts();
+  renderRecommendations();
   renderTable();
 }
 
@@ -389,6 +438,7 @@ function renderTable() {
 
   const onlySignup = document.getElementById('onlySignup').checked;
   const kw = document.getElementById('searchInput').value.trim().toLowerCase();
+  const sortMode = document.getElementById('sortMode').value;
 
   const rows = (STATE.regions || []).filter(r => {
     if (CURRENT_AREA !== 'ALL' && r.area !== CURRENT_AREA) return false;
@@ -399,6 +449,10 @@ function renderTable() {
     }
     return true;
   });
+
+  if (sortMode === 'latency') {
+    rows.sort((a, b) => getRegionScore(a.region_key) - getRegionScore(b.region_key));
+  }
 
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = rows.map(r => {

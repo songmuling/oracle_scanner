@@ -156,69 +156,53 @@ class GeoResolver:
 
 def classify_route(region_key: str, countries: set[str], asns: set[int], hops: list[dict]) -> str:
     if not hops:
-        return "未知"
+        return ""
     apac_countries = {"JP", "KR", "SG", "HK", "TW", "MY", "ID", "TH", "VN", "PH", "IN", "AU", "NZ"}
-    eu_dest_countries = EU_COUNTRIES
-    us_dest_countries = US_COUNTRIES
     dest_country = ""
+    final_rtt = 0.0
     for h in reversed(hops):
-        if h.get("country") and h["country"] != "LAN":
-            dest_country = h["country"]
+        if h.get("ip") and h["ip"] != "*":
+            if not dest_country and h.get("country") and h["country"] != "LAN":
+                dest_country = h["country"]
+            if final_rtt == 0.0 and h.get("rtt_ms") is not None:
+                final_rtt = float(h["rtt_ms"])
+        if dest_country and final_rtt > 0.0:
             break
 
     is_apac = region_key.startswith("ap-") or region_key.startswith("il-") or (dest_country in apac_countries)
-    is_eu = region_key.startswith(("eu-", "uk-")) or (dest_country in eu_dest_countries)
-    is_na = region_key.startswith(("us-", "ca-", "mx-")) or (dest_country in us_dest_countries)
+    is_eu = region_key.startswith(("eu-", "uk-")) or (dest_country in EU_COUNTRIES)
+    is_na = region_key.startswith(("us-", "ca-", "mx-")) or (dest_country in US_COUNTRIES)
     is_sa_mea = region_key.startswith(("sa-", "me-", "af-"))
 
-    rtts = [h["rtt_ms"] for h in hops if h.get("rtt_ms") is not None]
-    max_rtt = max(rtts) if rtts else 0.0
-
-    tags = []
-    if 4809 in asns or 23764 in asns:
-        tags.append("CN2")
-    elif 9929 in asns or 10099 in asns:
-        tags.append("联通9929")
-    elif 4134 in asns:
-        tags.append("电信163")
-    elif 4837 in asns:
-        tags.append("联通169")
-    elif 58453 in asns or 9808 in asns:
-        tags.append("移动CMI")
-
     if is_apac:
-        is_jp_dest = (dest_country == "JP") or ("ap-tokyo" in region_key) or ("ap-osaka" in region_key)
-        if countries & US_COUNTRIES:
-            tags.append("绕美")
-        elif countries & EU_COUNTRIES:
-            tags.append("绕欧")
-        elif 2914 in asns and not is_jp_dest:
-            tags.append("经NTT")
-        elif countries and not (countries & US_EU_COUNTRIES):
-            if max_rtt > 0 and max_rtt < 180:
-                tags.append("直连")
-    elif is_eu:
-        if countries & US_COUNTRIES:
-            tags.append("绕美")
-        elif countries:
-            tags.append("直达" if max_rtt < 220 else "常规")
-    elif is_na:
-        if countries & EU_COUNTRIES:
-            tags.append("绕欧")
-        elif countries:
-            tags.append("直达" if max_rtt < 220 else "常规")
-    elif is_sa_mea:
-        if countries & EU_COUNTRIES and not region_key.startswith("me-"):
-            tags.append("绕欧")
-        elif countries & US_COUNTRIES:
-            tags.append("经美")
-        elif countries:
-            tags.append("直达" if max_rtt < 240 else "常规")
-    else:
-        if countries:
-            tags.append("直达" if max_rtt < 220 else "常规")
+        if final_rtt > 0 and final_rtt < 115:
+            return "直连"
+        if final_rtt >= 140:
+            return "绕路"
+        if countries & US_EU_COUNTRIES:
+            return "绕路"
+        if final_rtt > 0 or countries:
+            return "直连"
+        return ""
 
-    return " · ".join(tags) if tags else "常规"
+    if is_eu:
+        if countries & US_COUNTRIES:
+            return "绕路"
+        return ""
+
+    if is_na:
+        if countries & EU_COUNTRIES:
+            return "绕路"
+        if final_rtt > 0 and final_rtt < 210:
+            return "直连"
+        return ""
+
+    if is_sa_mea:
+        if (countries & EU_COUNTRIES) and not region_key.startswith("me-"):
+            return "绕路"
+        return ""
+
+    return ""
 
 
 def download_mmdb_files(data_dir: str) -> dict:
