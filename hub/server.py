@@ -213,7 +213,22 @@ def add_alert(level: str, title: str, detail: str = "") -> None:
     if target_url and level in ("success", "warn", "highlight"):
         try:
             if is_feishu:
-                body = {"msg_type": "text", "content": {"text": f"【Oracle Scanner】{title}\n{detail}".strip()}}
+                template_color = "green" if level in ("highlight", "success") else ("orange" if level == "warn" else "blue")
+                ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+                md_lines = [f"**详情**：{detail}" if detail else "**状态**：已触发监控告警", f"**时间**：{ts_str}"]
+                body = {
+                    "msg_type": "interactive",
+                    "card": {
+                        "config": {"wide_screen_mode": True},
+                        "header": {
+                            "template": template_color,
+                            "title": {"tag": "plain_text", "content": f"🌐 Oracle Scanner · {title}"},
+                        },
+                        "elements": [
+                            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(md_lines)}},
+                        ],
+                    },
+                }
             else:
                 body = {"title": title, "text": f"{title}\n{detail}", "detail": detail}
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
