@@ -9,6 +9,7 @@ Oracle Scanner Hub - 中心调度、Oracle 可用区监控与双栈历史分析�
 """
 
 import base64
+import gzip
 import json
 import os
 import queue
@@ -615,8 +616,14 @@ class HubHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: dict) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        ae = self.headers.get("Accept-Encoding", "")
+        use_gzip = ("gzip" in ae) and (len(raw) > 1024)
+        if use_gzip:
+            raw = gzip.compress(raw, compresslevel=5)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()

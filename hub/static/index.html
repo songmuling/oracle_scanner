@@ -543,13 +543,38 @@ async function triggerSignupCheck() {
   }
 }
 
+let historyReqSeq = 0;
+const HISTORY_CACHE = new Map();
+
 async function openHistory(region, title) {
   document.getElementById('chartTitle').textContent = `${title} (${region}) - 24 小时趋势`;
   openModal('chartModal');
-  const res = await fetch(`/api/history?region=${encodeURIComponent(region)}&hours=24`);
-  const data = await res.json();
-
   if (!chartInst) chartInst = echarts.init(document.getElementById('chartBox'));
+  chartInst.clear();
+  chartInst.resize();
+
+  const reqId = ++historyReqSeq;
+  const cached = HISTORY_CACHE.get(region);
+  let data;
+  if (cached && (Date.now() - cached.ts < 120000)) {
+    data = cached.data;
+  } else {
+    chartInst.showLoading({
+      text: '加载 24h 曲线中...',
+      color: '#3b82f6',
+      textColor: '#cbd5e1',
+      maskColor: 'rgba(11, 16, 32, 0.55)',
+    });
+    try {
+      const res = await fetch(`/api/history?region=${encodeURIComponent(region)}&hours=24`);
+      data = await res.json();
+      HISTORY_CACHE.set(region, { ts: Date.now(), data });
+    } finally {
+      if (reqId === historyReqSeq) chartInst.hideLoading();
+    }
+  }
+  if (reqId !== historyReqSeq) return;
+
   const groups = {};
   (data.series || []).forEach(p => {
     const key = `${p.node_name} IPv${p.family}`;
