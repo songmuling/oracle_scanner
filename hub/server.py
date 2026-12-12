@@ -31,6 +31,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 sys.path.insert(0, BASE_DIR)
 
+import feishu_bot  # noqa: E402
 import geo  # noqa: E402
 import oracle_monitor  # noqa: E402
 
@@ -508,6 +509,214 @@ def wait_for_task(task_id: str, timeout: float = 12.0) -> dict | None:
     return holder["result"]
 
 
+def execute_custom_probe(target: str, port: int = 443) -> dict:
+    online = get_online_agents(role="probe")
+    if not online:
+        return {"ok": False, "error": "当前无在线探针"}
+    tasks = []
+    for ag in online:
+        tid = f"cp_{secrets.token_hex(6)}"
+        ag["task_queue"].put({
+            "task_id": tid,
+            "type": "custom_probe",
+            "target": target,
+            "port": port,
+            "traceroute": True,
+        })
+        tasks.append((ag["node_name"], tid))
+
+    results = {}
+    threads = []
+
+    def _wait_cp(nname: str, tid: str):
+        res = wait_for_task(tid, timeout=15.0)
+        results[nname] = res or {"ok": False, "error": "timeout"}
+
+    for nname, tid in tasks:
+        t = threading.Thread(target=_wait_cp, args=(nname, tid))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    return {"ok": True, "target": target, "port": port, "nodes": results}
+
+
+def query_region_24h_stats(region_key: str) -> list[dict]:
+    since = int(time.time() - 86400)
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                """
+                SELECT ts, node_name, family, median_ms, loss_pct
+                FROM probe_results
+                WHERE region_key = ? AND ts >= ?
+                ORDER BY ts ASC
+                """,
+                (region_key, since),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    buckets: dict[tuple[str, int], dict] = {}
+    for r in rows:
+        k = (r["node_name"], int(r["family"]))
+        b = buckets.setdefault(k, {"rtts": [], "losses": [], "peak_rtts": []})
+        b["losses"].append(float(r["loss_pct"] or 0.0))
+        if r["median_ms"] is not None:
+            ms = float(r["median_ms"])
+            b["rtts"].append(ms)
+            hr = time.localtime(r["ts"]).tm_hour
+            if 20 <= hr <= 23:
+                b["peak_rtts"].append(ms)
+
+    out = []
+    for (nname, fam), b in sorted(buckets.items()):
+        rtts = b["rtts"]
+        prtts = b["peak_rtts"]
+        out.append({
+            "node_name": nname,
+            "family": fam,
+            "min_ms": round(min(rtts), 1) if rtts else None,
+            "avg_ms": round(sum(rtts) / len(rtts), 1) if rtts else None,
+            "max_ms": round(max(rtts), 1) if rtts else None,
+            "avg_loss": round(sum(b["losses"]) / len(b["losses"]), 1) if b["losses"] else 0.0,
+            "peak_avg": round(sum(prtts) / len(prtts), 1) if prtts else None,
+        })
+    return out
+
+
+def build_overview_payload() -> dict:
+    now = time.time()
+    with AGENTS_LOCK:
+        agents_list = sorted(
+            [
+                {
+                    "agent_id": a["agent_id"],
+                    "node_name": a["node_name"],
+                    "version": a["version"],
+                    "arch": a["arch"],
+                    "os": a["os"],
+                    "use_mark": a["use_mark"],
+                    "remote_ip": a["remote_ip"],
+                    "public_v4": a.get("public_v4", ""),
+                    "public_v6": a.get("public_v6", ""),
+                    "last_seen": int(a["last_seen"]),
+                    "online": (now - a["last_seen"]) <= 45,
+                }
+                for a in AGENTS.values()
+                if a.get("role", "probe") == "probe"
+            ],
+            key=lambda x: x["node_name"],
+        )
+        return_agents = sorted(
+            [
+                {
+                    "node_name": a["node_name"],
+                    "bind_region": a.get("bind_region", ""),
+                    "online": (now - a["last_seen"]) <= 45,
+                }
+                for a in AGENTS.values()
+                if a.get("role") == "return"
+            ],
+            key=lambda x: x["node_name"],
+        )
+
+    with DB_LOCK:
+        conn = get_conn()
+        try:
+            reg_rows = [dict(r) for r in conn.execute("SELECT * FROM regions ORDER BY area, region_key").fetchall()]
+            latest_rows = conn.execute(
+                """
+                SELECT p.*
+                FROM probe_results p
+                INNER JOIN (
+                    SELECT region_key, node_name, family, MAX(id) AS max_id
+                    FROM probe_results
+                    WHERE ts >= ?
+                    GROUP BY region_key, node_name, family
+                ) t ON p.id = t.max_id
+                """,
+                (int(now - 86400),),
+            ).fetchall()
+            trace_rows = conn.execute(
+                """
+                SELECT tr.region_key, tr.node_name, tr.family, tr.route_tag, tr.ts, tr.hops_json
+                FROM traceroute_cache tr
+                INNER JOIN (
+                    SELECT region_key, node_name, family, MAX(id) AS max_id
+                    FROM traceroute_cache
+                    GROUP BY region_key, node_name, family
+                ) t ON tr.id = t.max_id
+                """
+            ).fetchall()
+            alerts = [
+                dict(a)
+                for a in conn.execute("SELECT * FROM alerts WHERE acked=0 ORDER BY id DESC LIMIT 20").fetchall()
+            ]
+        finally:
+            conn.close()
+
+    trace_map: dict[tuple[str, str, str], dict] = {}
+    for tr in trace_rows:
+        summary = ""
+        try:
+            hops = json.loads(tr["hops_json"] or "[]")
+            segs = []
+            for h in hops:
+                if not h.get("ip") or h["ip"] == "*":
+                    continue
+                cname = h.get("country_name") or h.get("country") or ""
+                org = (h.get("as_org") or "").split()[0] if h.get("as_org") else ""
+                if h.get("asn") and h["asn"] in geo.KNOWN_ASN_LABELS:
+                    org = geo.KNOWN_ASN_LABELS[h["asn"]]
+                lbl = f"{cname}({org})" if (cname and org) else (cname or org)
+                if lbl and (not segs or segs[-1] != lbl):
+                    segs.append(lbl)
+            if segs:
+                summary = " → ".join(segs[:6]) + (f" ({len(hops)}跳)" if hops else "")
+        except Exception:
+            pass
+        trace_map[(tr["region_key"], tr["node_name"], str(tr["family"]))] = {
+            "route_tag": tr["route_tag"] or "",
+            "route_summary": summary,
+            "trace_ts": tr["ts"],
+        }
+
+    matrix: dict[str, dict] = {}
+    for row in latest_rows:
+        rk = row["region_key"]
+        nn = row["node_name"]
+        fam = str(row["family"])
+        tinfo = trace_map.get((rk, nn, fam), {})
+        matrix.setdefault(rk, {}).setdefault(nn, {})[fam] = {
+            "ts": row["ts"],
+            "ip": row["target_ip"],
+            "min_ms": row["min_ms"],
+            "median_ms": row["median_ms"],
+            "avg_ms": row["avg_ms"],
+            "jitter_ms": row["jitter_ms"],
+            "loss_pct": row["loss_pct"],
+            "error": row["error"],
+            "route_tag": tinfo.get("route_tag", ""),
+            "route_summary": tinfo.get("route_summary", ""),
+            "trace_ts": tinfo.get("trace_ts", 0),
+        }
+
+    return {
+        "ok": True,
+        "hub_token": HUB_TOKEN,
+        "geo_status": GEO_RESOLVER.status(),
+        "last_probe_dispatch": int(get_meta("last_probe_dispatch", "0") or 0),
+        "last_signup_check": int(get_meta("last_signup_check", "0") or 0),
+        "agents": agents_list,
+        "return_agents": return_agents,
+        "regions": reg_rows,
+        "matrix": matrix,
+        "alerts": alerts,
+    }
+
+
 def run_backfill_worker(only_signup: bool = False) -> None:
     global BACKFILL_RUNNING
     try:
@@ -712,122 +921,7 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/overview":
-            now = time.time()
-            with AGENTS_LOCK:
-                agents_list = sorted(
-                    [
-                        {
-                            "agent_id": a["agent_id"],
-                            "node_name": a["node_name"],
-                            "version": a["version"],
-                            "arch": a["arch"],
-                            "os": a["os"],
-                            "use_mark": a["use_mark"],
-                            "remote_ip": a["remote_ip"],
-                            "public_v4": a.get("public_v4", ""),
-                            "public_v6": a.get("public_v6", ""),
-                            "last_seen": int(a["last_seen"]),
-                            "online": (now - a["last_seen"]) <= 45,
-                        }
-                        for a in AGENTS.values()
-                        if a.get("role", "probe") == "probe"
-                    ],
-                    key=lambda x: x["node_name"],
-                )
-
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    reg_rows = [dict(r) for r in conn.execute("SELECT * FROM regions ORDER BY area, region_key").fetchall()]
-                    # 每个 (region_key, node_name, family) 取最新一条
-                    latest_rows = conn.execute(
-                        """
-                        SELECT p.*
-                        FROM probe_results p
-                        INNER JOIN (
-                            SELECT region_key, node_name, family, MAX(id) AS max_id
-                            FROM probe_results
-                            WHERE ts >= ?
-                            GROUP BY region_key, node_name, family
-                        ) t ON p.id = t.max_id
-                        """,
-                        (int(now - 86400),),
-                    ).fetchall()
-                    trace_rows = conn.execute(
-                        """
-                        SELECT tr.region_key, tr.node_name, tr.family, tr.route_tag, tr.ts, tr.hops_json
-                        FROM traceroute_cache tr
-                        INNER JOIN (
-                            SELECT region_key, node_name, family, MAX(id) AS max_id
-                            FROM traceroute_cache
-                            GROUP BY region_key, node_name, family
-                        ) t ON tr.id = t.max_id
-                        """
-                    ).fetchall()
-                    alerts = [
-                        dict(a)
-                        for a in conn.execute("SELECT * FROM alerts WHERE acked=0 ORDER BY id DESC LIMIT 20").fetchall()
-                    ]
-                finally:
-                    conn.close()
-
-            trace_map: dict[tuple[str, str, str], dict] = {}
-            for tr in trace_rows:
-                summary = ""
-                try:
-                    hops = json.loads(tr["hops_json"] or "[]")
-                    segs = []
-                    for h in hops:
-                        if not h.get("ip") or h["ip"] == "*":
-                            continue
-                        cname = h.get("country_name") or h.get("country") or ""
-                        org = (h.get("as_org") or "").split()[0] if h.get("as_org") else ""
-                        if h.get("asn") and h["asn"] in geo.KNOWN_ASN_LABELS:
-                            org = geo.KNOWN_ASN_LABELS[h["asn"]]
-                        lbl = f"{cname}({org})" if (cname and org) else (cname or org)
-                        if lbl and (not segs or segs[-1] != lbl):
-                            segs.append(lbl)
-                    if segs:
-                        summary = " → ".join(segs[:6]) + (f" ({len(hops)}跳)" if hops else "")
-                except Exception:
-                    pass
-                trace_map[(tr["region_key"], tr["node_name"], str(tr["family"]))] = {
-                    "route_tag": tr["route_tag"] or "",
-                    "route_summary": summary,
-                    "trace_ts": tr["ts"],
-                }
-
-            matrix: dict[str, dict] = {}
-            for row in latest_rows:
-                rk = row["region_key"]
-                nn = row["node_name"]
-                fam = str(row["family"])
-                tinfo = trace_map.get((rk, nn, fam), {})
-                matrix.setdefault(rk, {}).setdefault(nn, {})[fam] = {
-                    "ts": row["ts"],
-                    "ip": row["target_ip"],
-                    "min_ms": row["min_ms"],
-                    "median_ms": row["median_ms"],
-                    "avg_ms": row["avg_ms"],
-                    "jitter_ms": row["jitter_ms"],
-                    "loss_pct": row["loss_pct"],
-                    "error": row["error"],
-                    "route_tag": tinfo.get("route_tag", ""),
-                    "route_summary": tinfo.get("route_summary", ""),
-                    "trace_ts": tinfo.get("trace_ts", 0),
-                }
-
-            self._send_json(200, {
-                "ok": True,
-                "hub_token": HUB_TOKEN,
-                "geo_status": GEO_RESOLVER.status(),
-                "last_probe_dispatch": int(get_meta("last_probe_dispatch", "0") or 0),
-                "last_signup_check": int(get_meta("last_signup_check", "0") or 0),
-                "agents": agents_list,
-                "regions": reg_rows,
-                "matrix": matrix,
-                "alerts": alerts,
-            })
+            self._send_json(200, build_overview_payload())
             return
 
         if path == "/api/history":
@@ -1194,38 +1288,11 @@ class HubHandler(BaseHTTPRequestHandler):
             if not target:
                 self._send_json(400, {"ok": False, "error": "请输入 IP 或域名"})
                 return
-            online = get_online_agents()
-            if not online:
-                self._send_json(400, {"ok": False, "error": "当前无在线探针"})
+            res = execute_custom_probe(target, port)
+            if not res.get("ok"):
+                self._send_json(400, res)
                 return
-
-            tasks = []
-            for ag in online:
-                tid = f"cp_{secrets.token_hex(6)}"
-                ag["task_queue"].put({
-                    "task_id": tid,
-                    "type": "custom_probe",
-                    "target": target,
-                    "port": port,
-                    "traceroute": True,
-                })
-                tasks.append((ag["node_name"], tid))
-
-            results = {}
-            threads = []
-
-            def _wait_cp(nname: str, tid: str):
-                res = wait_for_task(tid, timeout=15.0)
-                results[nname] = res or {"ok": False, "error": "timeout"}
-
-            for nname, tid in tasks:
-                t = threading.Thread(target=_wait_cp, args=(nname, tid))
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-
-            self._send_json(200, {"ok": True, "target": target, "port": port, "nodes": results})
+            self._send_json(200, res)
             return
 
         if path == "/api/region/update":
@@ -1381,6 +1448,14 @@ def main() -> None:
 
     t = threading.Thread(target=scheduler_loop, daemon=True)
     t.start()
+
+    feishu_bot.start_bot_thread({
+        "get_overview": build_overview_payload,
+        "dispatch_ping": dispatch_batch_ping_to_all,
+        "run_signup": run_signup_check,
+        "run_custom_probe": execute_custom_probe,
+        "query_region_24h": query_region_24h_stats,
+    })
 
     srv = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
     try:
