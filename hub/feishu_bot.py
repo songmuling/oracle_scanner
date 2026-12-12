@@ -15,9 +15,16 @@ import time
 
 try:
     import lark_oapi as lark
-    from lark_oapi.api.im.v1 import ReplyMessageRequest, ReplyMessageRequestBody
+    from lark_oapi.api.im.v1 import (
+        CreateMessageRequest,
+        CreateMessageRequestBody,
+        ReplyMessageRequest,
+        ReplyMessageRequestBody,
+    )
 except ImportError:
     lark = None
+
+_API_CLIENT = None
 
 SEEN_MSG_IDS = collections.deque(maxlen=500)
 SEEN_LOCK = threading.Lock()
@@ -31,7 +38,7 @@ IP_OR_DOMAIN_RE = re.compile(
 )
 
 
-def _reply_card(client, message_id: str, title: str, md_body: str, color: str = "blue") -> None:
+def _build_card(title: str, md_body: str, color: str = "blue") -> str:
     card = {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -42,13 +49,17 @@ def _reply_card(client, message_id: str, title: str, md_body: str, color: str = 
             {"tag": "div", "text": {"tag": "lark_md", "content": md_body}},
         ],
     }
+    return json.dumps(card, ensure_ascii=False)
+
+
+def _reply_card(client, message_id: str, title: str, md_body: str, color: str = "blue") -> None:
     req = (
         ReplyMessageRequest.builder()
         .message_id(message_id)
         .request_body(
             ReplyMessageRequestBody.builder()
             .msg_type("interactive")
-            .content(json.dumps(card, ensure_ascii=False))
+            .content(_build_card(title, md_body, color))
             .build()
         )
         .build()
@@ -56,6 +67,31 @@ def _reply_card(client, message_id: str, title: str, md_body: str, color: str = 
     resp = client.im.v1.message.reply(req)
     if not resp.success():
         print(f"[!] Feishu reply failed: code={resp.code} msg={resp.msg}", flush=True)
+
+
+def send_alert_card(chat_id: str, title: str, detail: str = "", level: str = "highlight") -> bool:
+    if _API_CLIENT is None or not chat_id:
+        return False
+    color = "green" if level in ("highlight", "success") else ("orange" if level == "warn" else "blue")
+    ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    md_lines = [f"**详情**：{detail}" if detail else "**状态**：已触发监控告警", f"**时间**：{ts_str}"]
+    req = (
+        CreateMessageRequest.builder()
+        .receive_id_type("chat_id")
+        .request_body(
+            CreateMessageRequestBody.builder()
+            .receive_id(chat_id)
+            .msg_type("interactive")
+            .content(_build_card(f"🌐 Oracle Scanner · {title}", "\n".join(md_lines), color))
+            .build()
+        )
+        .build()
+    )
+    resp = _API_CLIENT.im.v1.message.create(req)
+    if not resp.success():
+        print(f"[!] Feishu alert push failed: code={resp.code} msg={resp.msg}", flush=True)
+        return False
+    return True
 
 
 def _norm_name(s: str) -> str:
@@ -275,6 +311,7 @@ def _handle_query(ctx: dict, raw_text: str) -> tuple[str, str, str]:
 
 
 def start_bot_thread(ctx: dict) -> None:
+    global _API_CLIENT
     app_id = os.environ.get("FEISHU_APP_ID", "").strip()
     app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
     if not app_id or not app_secret:
@@ -287,6 +324,7 @@ def start_bot_thread(ctx: dict) -> None:
     allowed_users = {x.strip() for x in allowed_raw.split(",") if x.strip()}
 
     api_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
+    _API_CLIENT = api_client
 
     def on_message(data) -> None:
         try:
@@ -307,6 +345,9 @@ def start_bot_thread(ctx: dict) -> None:
             if allowed_users and sender_id not in allowed_users:
                 print(f"[!] Feishu bot ignored unauthorized user: {sender_id}", flush=True)
                 return
+
+            if msg.chat_id and ctx.get("set_notify_chat"):
+                ctx["set_notify_chat"](msg.chat_id)
 
             content_obj = json.loads(msg.content or "{}")
             text = content_obj.get("text", "")

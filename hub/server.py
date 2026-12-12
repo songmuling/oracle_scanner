@@ -200,6 +200,15 @@ def add_alert(level: str, title: str, detail: str = "") -> None:
         finally:
             conn.close()
 
+    # 优先使用已登录的飞书自建应用直接推送到最近对话的 chat_id；若未配置则回退到 Webhook
+    notify_chat_id = os.environ.get("FEISHU_NOTIFY_CHAT_ID", "").strip() or get_meta("feishu_notify_chat_id", "")
+    if level in ("success", "warn", "highlight") and notify_chat_id:
+        try:
+            if feishu_bot.send_alert_card(notify_chat_id, title, detail, level):
+                return
+        except Exception as exc:
+            print(f"[!] Feishu app alert failed: {exc}", flush=True)
+
     feishu_val = os.environ.get("FEISHU_WEBHOOK", "").strip() or get_meta("feishu_webhook", "")
     webhook = os.environ.get("WEBHOOK_URL", "").strip() or get_meta("webhook_url", "")
     target_url = ""
@@ -1455,6 +1464,7 @@ def main() -> None:
         "run_signup": run_signup_check,
         "run_custom_probe": execute_custom_probe,
         "query_region_24h": query_region_24h_stats,
+        "set_notify_chat": lambda cid: set_meta("feishu_notify_chat_id", cid),
     })
 
     srv = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
